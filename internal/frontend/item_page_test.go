@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"compress/gzip"
 	"encoding/base64"
+	"encoding/json"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -115,6 +116,22 @@ func TestFitQueryDefaultsNPCProfileAndRejectsInvalidBounds(t *testing.T) {
 	for _, raw := range []url.Values{{"min_ehp": {"-1"}}, {"max_dps": {"NaN"}}, {"sort": {"unknown"}}, {"groups": {"1,0"}}} {
 		if _, _, err := itemFitQuery(raw); err == nil {
 			t.Errorf("accepted invalid fitting query %v", raw)
+		}
+	}
+}
+
+func TestItemPropertiesPreserveFractionalDogmaLevels(t *testing.T) {
+	var data api.UniverseItemData
+	if err := json.Unmarshal([]byte(`{"item":{"meta_level":8.5,"tech_level":2}}`), &data); err != nil {
+		t.Fatal(err)
+	}
+	var body bytes.Buffer
+	if err := itemProperties(itemPageView{Data: data}).Render(t.Context(), &body); err != nil {
+		t.Fatal(err)
+	}
+	for _, property := range []string{"Meta Level</span><strong>8.5</strong>", "Tech Level</span><strong>2</strong>"} {
+		if !strings.Contains(body.String(), property) {
+			t.Errorf("missing property %q", property)
 		}
 	}
 }

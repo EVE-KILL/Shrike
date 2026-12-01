@@ -297,10 +297,10 @@ templ itemProperties(view itemPageView) {
 				@itemProperty("Radius", fullNumber(view.Data.Item.Radius)+" m")
 			}
 			if view.Data.Item.MetaLevel > 0 {
-				@itemProperty("Meta Level", strconv.FormatInt(view.Data.Item.MetaLevel, 10))
+				@itemProperty("Meta Level", strconv.FormatFloat(view.Data.Item.MetaLevel, 'f', -1, 64))
 			}
 			if view.Data.Item.TechLevel > 0 {
-				@itemProperty("Tech Level", strconv.FormatInt(view.Data.Item.TechLevel, 10))
+				@itemProperty("Tech Level", strconv.FormatFloat(view.Data.Item.TechLevel, 'f', -1, 64))
 			}
 			if view.Data.Item.Published {
 				@itemProperty("Published", "Yes")

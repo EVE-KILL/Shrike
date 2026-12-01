@@ -49,8 +49,8 @@ type UniverseItem struct {
 	BasePrice      float64 `json:"base_price"`
 	PortionSize    int64   `json:"portion_size"`
 	Radius         float64 `json:"radius"`
-	MetaLevel      int64   `json:"meta_level"`
-	TechLevel      int64   `json:"tech_level"`
+	MetaLevel      float64 `json:"meta_level"`
+	TechLevel      float64 `json:"tech_level"`
 }
 
 type UniverseAttribute struct {
@@ -126,21 +126,17 @@ func (r *HomepageReader) UniverseItem(ctx context.Context, id int64) (UniverseIt
 	if r == nil || r.db == nil || id < 1 || id > 2_147_483_647 {
 		return UniverseItemData{}, false, fmt.Errorf("invalid inventory item")
 	}
-	data, err := cachedHomepage(ctx, r, fmt.Sprintf("universe-item:%d", id), 2*time.Minute, func(ctx context.Context) (map[string]any, error) {
-		return loadUniverseType(ctx, r.db, id)
+	data, err := cachedHomepage(ctx, r, fmt.Sprintf("universe-item:%d", id), 2*time.Minute, func(ctx context.Context) (*UniverseItemData, error) {
+		row, err := loadUniverseType(ctx, r.db, id)
+		if err != nil || row == nil {
+			return nil, err
+		}
+		return decodeLegacyPayload[*UniverseItemData](jsonPayload(row))
 	})
 	if err != nil || data == nil {
-		return UniverseItemData{}, data != nil, err
-	}
-	encoded, err := json.Marshal(data)
-	if err != nil {
 		return UniverseItemData{}, false, err
 	}
-	var result UniverseItemData
-	if err := json.Unmarshal(encoded, &result); err != nil {
-		return UniverseItemData{}, false, err
-	}
-	return result, true, nil
+	return *data, true, nil
 }
 
 func (r *HomepageReader) UniverseItemKills(ctx context.Context, id int64, ship bool, limit int, after *int64) (KilllistPage, error) {

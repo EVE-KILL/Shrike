@@ -2029,13 +2029,13 @@ func itemProperties(view itemPageView) templ.Component {
 			}
 		}
 		if view.Data.Item.MetaLevel > 0 {
-			templ_7745c5c3_Err = itemProperty("Meta Level", strconv.FormatInt(view.Data.Item.MetaLevel, 10)).Render(ctx, templ_7745c5c3_Buffer)
+			templ_7745c5c3_Err = itemProperty("Meta Level", strconv.FormatFloat(view.Data.Item.MetaLevel, 'f', -1, 64)).Render(ctx, templ_7745c5c3_Buffer)
 			if templ_7745c5c3_Err != nil {
 				return templ_7745c5c3_Err
 			}
 		}
 		if view.Data.Item.TechLevel > 0 {
-			templ_7745c5c3_Err = itemProperty("Tech Level", strconv.FormatInt(view.Data.Item.TechLevel, 10)).Render(ctx, templ_7745c5c3_Buffer)
+			templ_7745c5c3_Err = itemProperty("Tech Level", strconv.FormatFloat(view.Data.Item.TechLevel, 'f', -1, 64)).Render(ctx, templ_7745c5c3_Buffer)
 			if templ_7745c5c3_Err != nil {
 				return templ_7745c5c3_Err
 			}
