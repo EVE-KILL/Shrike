@@ -11,6 +11,7 @@ import (
 
 	"github.com/danielgtaylor/huma/v2"
 	"github.com/danielgtaylor/huma/v2/adapters/humago"
+	"github.com/eve-kill/shrike/internal/fitting"
 )
 
 func TestFittingRoutesRegisterCanonicalAndFrontendAliases(t *testing.T) {
@@ -301,6 +302,79 @@ func TestGenerateFittingIDUsesFrontendLengthAndAlphabet(t *testing.T) {
 	for _, character := range id {
 		if !strings.ContainsRune(fittingIDAlphabet, character) {
 			t.Fatalf("fit ID %q contains invalid character %q", id, character)
+		}
+	}
+}
+
+func TestShipFittingMetadataCountsLossesAndDistinctModuleGroups(t *testing.T) {
+	ctx, pool := localAPITestPool(t, "shrike_fit_metadata_")
+	if _, err := pool.Exec(ctx, `
+		INSERT INTO inv_groups (group_id, name) VALUES (10,'Defense'), (20,'Speed');
+		INSERT INTO inv_types (type_id, group_id) VALUES (100,10), (200,20);
+		INSERT INTO fittings (fit_hash, family_hash, ship_type_id)
+		VALUES ('full','f',587), ('speed','s',587), ('empty','e',593);
+		INSERT INTO fitting_items (fit_hash, slot_group, ordinal, type_id)
+		VALUES ('full',1,0,100), ('full',1,1,100), ('full',2,0,200),
+		       ('speed',2,0,200), ('speed',6,0,100);
+		INSERT INTO killmail_fittings (killmail_id, fit_hash, ship_type_id, kill_time)
+		VALUES (1,'full',587,now()), (2,'full',587,now()), (3,'speed',587,now()),
+		       (4,'full',587,now() - interval '91 days'), (5,'empty',593,now());
+		INSERT INTO inv_groups (group_id, name) SELECT id, 'Tie' FROM generate_series(51,66) AS id;
+		INSERT INTO inv_types (type_id, group_id) SELECT id + 1000, id FROM generate_series(51,66) AS id;
+		INSERT INTO fittings (fit_hash, family_hash, ship_type_id) VALUES ('ties','t',594), ('blank','b',594);
+		INSERT INTO fitting_items (fit_hash, slot_group, ordinal, type_id)
+		SELECT 'ties', 1, id - 51, id + 1000 FROM generate_series(51,66) AS id;
+		INSERT INTO killmail_fittings (killmail_id, fit_hash, ship_type_id, kill_time) VALUES (6,'ties',594,now());
+		INSERT INTO killmail_fittings (killmail_id, fit_hash, ship_type_id, kill_time)
+		SELECT id, 'blank', 594, now() FROM generate_series(7,25) AS id;`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := pool.Exec(ctx, `INSERT INTO fitting_stats
+		(fit_hash, ship_type_id, dps_with_reload, engine_version, sde_version)
+		VALUES ('speed',587,150,$1,$2)`, fitting.DogmaEngineVersion, fitting.DogmaSDEVersion); err != nil {
+		t.Fatal(err)
+	}
+	handler := shipFittingMetadataHandler(Options{DB: pool})
+	tiedGroups := make([]UniverseFitMetaGroup, 0, 15)
+	for id := int64(51); id < 66; id++ {
+		tiedGroups = append(tiedGroups, UniverseFitMetaGroup{id, "Tie", 1, 5})
+	}
+	for _, tc := range []struct {
+		ship    string
+		filters url.Values
+		total   int64
+		groups  []UniverseFitMetaGroup
+	}{
+		{"587", nil, 3, []UniverseFitMetaGroup{{20, "Speed", 3, 100}, {10, "Defense", 2, 66.7}}},
+		{"587", url.Values{"min_dps": {"100"}}, 1, []UniverseFitMetaGroup{{20, "Speed", 1, 100}}},
+		{"587", url.Values{"groups": {"10,20"}}, 3, []UniverseFitMetaGroup{{20, "Speed", 3, 100}, {10, "Defense", 2, 66.7}}},
+		{"587", url.Values{"min_dps": {"500"}}, 0, []UniverseFitMetaGroup{}},
+		{"593", nil, 1, []UniverseFitMetaGroup{}},
+		{"594", nil, 20, tiedGroups},
+		{"999", nil, 0, []UniverseFitMetaGroup{}},
+	} {
+		payload, err := handler(ctx, &legacyRequest{Params: map[string]string{"id": tc.ship}, Query: tc.filters})
+		if err != nil {
+			t.Fatal(err)
+		}
+		meta, err := decodeLegacyPayload[UniverseFitMeta](payload)
+		if err != nil || meta.TotalKills != tc.total || !reflect.DeepEqual(meta.Groups, tc.groups) {
+			t.Errorf("hull %s, filters %v: got total %d and groups %+v, want %d and %+v, err %v",
+				tc.ship, tc.filters, meta.TotalKills, meta.Groups, tc.total, tc.groups, err)
+		}
+	}
+}
+
+func TestShipFittingMetadataRejectsInvalidRequestsBeforeQuery(t *testing.T) {
+	handler := shipFittingMetadataHandler(Options{})
+	for _, req := range []*legacyRequest{
+		{Params: map[string]string{"id": "-1"}},
+		{Params: map[string]string{"id": "587"}, Query: url.Values{"groups": {"invalid"}}},
+	} {
+		_, err := handler(t.Context(), req)
+		var status huma.StatusError
+		if !errors.As(err, &status) || status.GetStatus() != http.StatusBadRequest {
+			t.Fatalf("request %v returned %v, want HTTP 400", req, err)
 		}
 	}
 }

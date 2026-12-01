@@ -24,72 +24,49 @@ func shipFittingMetadataHandler(opts Options) legacyHandler {
 		}
 		statsJoin := `LEFT JOIN fitting_stats filtered_stats ON filtered_stats.fit_hash=kf.fit_hash
 				  AND filtered_stats.engine_version=$2 AND filtered_stats.sde_version=$3`
-		results, err := queryMapsConcurrent(ctx, opts.DB,
-			databaseQuery{
-				SQL: fmt.Sprintf(`
-					WITH ship_kills AS (
-						SELECT kf.fit_hash, COUNT(*)::int AS uses
-						FROM killmail_fittings kf
-						%s
-						WHERE kf.ship_type_id = $1
-						  AND kf.kill_time >= NOW() - INTERVAL '90 days'
-						  %s
-						GROUP BY kf.fit_hash
-					),
-					total_kills AS (
-						SELECT COALESCE(SUM(uses), 0)::int AS total
-						FROM ship_kills
-					),
-					fit_groups AS (
-						SELECT DISTINCT kills.fit_hash,
-						       groups.group_id,
-						       groups.name AS group_name,
-						       kills.uses
-						FROM ship_kills kills
-						JOIN fitting_items item
-						  ON item.fit_hash = kills.fit_hash
-						JOIN inv_types item_type
-						  ON item_type.type_id = item.type_id
-						JOIN inv_groups groups
-						  ON groups.group_id = item_type.group_id
-						WHERE item.slot_group BETWEEN 1 AND 5
-					)
-					SELECT groups.group_id,
-					       groups.group_name,
-					       SUM(groups.uses)::int AS kill_count,
-					       ROUND(
-					         SUM(groups.uses)::numeric /
-					         NULLIF(total.total, 0) * 100, 1
-					       ) AS pct
-					FROM fit_groups groups
-					CROSS JOIN total_kills total
-					GROUP BY groups.group_id, groups.group_name, total.total
-					HAVING SUM(groups.uses)::numeric /
-					       NULLIF(total.total, 0) * 100 >= 5
-					ORDER BY pct DESC
-					LIMIT 15`, statsJoin, filterSQL),
-				Args: args,
-			},
-			databaseQuery{
-				SQL: fmt.Sprintf(`
-					SELECT COUNT(*)::bigint AS total
-					FROM killmail_fittings kf
-					%s
-					WHERE kf.ship_type_id = $1
-					  AND kf.kill_time >= NOW() - INTERVAL '90 days'
-					  %s`, statsJoin, filterSQL),
-				Args: args,
-			},
-		)
+		rows, err := queryMaps(ctx, opts.DB, fmt.Sprintf(`
+			WITH ship_kills AS (
+				SELECT kf.fit_hash, COUNT(*)::int AS uses
+				FROM killmail_fittings kf
+				%s
+				WHERE kf.ship_type_id = $1
+				  AND kf.kill_time >= NOW() - INTERVAL '90 days'
+				  %s
+				GROUP BY kf.fit_hash
+			), total_kills AS (
+				SELECT COALESCE(SUM(uses), 0)::bigint AS total FROM ship_kills
+			), fit_groups AS (
+				SELECT DISTINCT kills.fit_hash, kills.uses, item_type.group_id
+				FROM ship_kills kills
+				JOIN fitting_items item ON item.fit_hash = kills.fit_hash
+				JOIN inv_types item_type ON item_type.type_id = item.type_id
+				WHERE item.slot_group BETWEEN 1 AND 5
+			), group_counts AS (
+				SELECT group_id, SUM(uses)::int AS kill_count
+				FROM fit_groups GROUP BY group_id
+			)
+			SELECT totals.total, top_groups.*
+			FROM total_kills totals
+			LEFT JOIN LATERAL (
+				SELECT counts.group_id, groups.name AS group_name, counts.kill_count,
+				       ROUND(counts.kill_count::numeric / NULLIF(totals.total, 0) * 100, 1) AS pct
+				FROM group_counts counts
+				JOIN inv_groups groups USING (group_id)
+				WHERE counts.kill_count::numeric / NULLIF(totals.total, 0) * 100 >= 5
+				ORDER BY pct DESC, counts.group_id LIMIT 15
+			) top_groups ON TRUE
+			ORDER BY top_groups.pct DESC, top_groups.group_id`, statsJoin, filterSQL), args...)
 		if err != nil {
 			return legacyPayload{}, err
 		}
-		total := int64(0)
-		if len(results[1]) > 0 {
-			total = int64OrZero(results[1][0]["total"])
-		}
-		groups := make([]map[string]any, 0, len(results[0]))
-		for _, row := range results[0] {
+		// The outer join returns the total even when no module group qualifies.
+		var total int64
+		groups := make([]map[string]any, 0, len(rows))
+		for _, row := range rows {
+			total = int64OrZero(row["total"])
+			if row["group_id"] == nil {
+				continue
+			}
 			groups = append(groups, map[string]any{
 				"group_id": row["group_id"], "name": row["group_name"],
 				"kill_count": row["kill_count"], "pct": row["pct"],
