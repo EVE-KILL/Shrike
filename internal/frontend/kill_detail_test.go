@@ -4,6 +4,7 @@ import (
 	"context"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -131,5 +132,50 @@ func TestKillDetailDistinguishesRecordedFitFromItemBreakdown(t *testing.T) {
 	}
 	if strings.Contains(body.String(), ">Fitted<") {
 		t.Error("different valuation definitions still share the Fitted label")
+	}
+}
+
+func BenchmarkKillDetailContainerCargo(b *testing.B) {
+	for _, containers := range []int{1, 16, 128} {
+		b.Run(strconv.Itoa(containers), func(b *testing.B) {
+			var data api.KillmailPageData
+			for i := range containers {
+				parent := len(data.Items)
+				data.Items = append(data.Items, api.KillmailItem{ItemIndex: parent, TypeID: 1, Slot: "cargo", IsContainer: true})
+				for j := range 12 {
+					data.Items = append(data.Items, api.KillmailItem{
+						ItemIndex: len(data.Items), TypeID: int64(2 + j%8), ParentIndex: &parent, Slot: "container_item",
+						QuantityDropped: 1, Price: float64(i + 1),
+					})
+				}
+			}
+			b.ReportAllocs()
+			for b.Loop() {
+				killBuildView(data)
+			}
+		})
+	}
+}
+
+func TestKillDetailKeepsContainerOrderAndSlotOwnership(t *testing.T) {
+	items := []api.KillmailItem{
+		{ItemIndex: 1, TypeID: 1, Slot: "cargo", IsContainer: true},
+		{ItemIndex: 2, TypeID: 1, Slot: "cargo", IsContainer: true},
+		{TypeID: 12, ParentIndex: ptrKill(2), Slot: "container_item", QuantityDropped: 1},
+		{TypeID: 15, ParentIndex: ptrKill(1), Slot: "container_item", FlagID: 27, QuantityDestroyed: 1},
+		{TypeID: 12, ParentIndex: ptrKill(1), Slot: "container_item", QuantityDropped: 3},
+		{TypeID: 15, ParentIndex: ptrKill(1), Slot: "container_item", QuantityDropped: 2},
+	}
+	view := killBuildView(api.KillmailPageData{Items: items})
+	rows := view.Groups[0].Rows
+	first, second := rows[0].Children, rows[1].Children
+	if len(first) != 2 || first[0].TypeID != 15 || first[0].QuantityDropped != 2 || first[0].QuantityDestroyed != 1 || first[1].TypeID != 12 {
+		t.Fatalf("first container: %+v", first)
+	}
+	if len(second) != 1 || second[0].TypeID != 12 || second[0].QuantityDropped != 1 {
+		t.Fatalf("second container: %+v", second)
+	}
+	if view.Wheel[0].Item != nil || items[3].QuantityDropped != 0 {
+		t.Fatal("contained item reached a wheel slot or mutated the source quantity")
 	}
 }

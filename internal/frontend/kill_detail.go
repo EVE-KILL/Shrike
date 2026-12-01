@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/url"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -82,22 +83,26 @@ func killBuildView(data api.KillmailPageData) killDetailView {
 			view.TopDamage = top
 		}
 	}
-	children := map[int]map[int64]*api.KillmailItem{}
+	type containerContents struct {
+		items  []api.KillmailItem
+		byType map[int64]int
+	}
+	children := make(map[int]*containerContents)
 	for _, item := range data.Items {
 		if item.ParentIndex == nil || item.Slot != "container_item" {
 			continue
 		}
 		bucket := children[*item.ParentIndex]
 		if bucket == nil {
-			bucket = map[int64]*api.KillmailItem{}
+			bucket = &containerContents{byType: make(map[int64]int)}
 			children[*item.ParentIndex] = bucket
 		}
-		if prior := bucket[item.TypeID]; prior != nil {
-			prior.QuantityDropped += item.QuantityDropped
-			prior.QuantityDestroyed += item.QuantityDestroyed
+		if index, exists := bucket.byType[item.TypeID]; exists {
+			bucket.items[index].QuantityDropped += item.QuantityDropped
+			bucket.items[index].QuantityDestroyed += item.QuantityDestroyed
 		} else {
-			copy := item
-			bucket[item.TypeID] = &copy
+			bucket.byType[item.TypeID] = len(bucket.items)
+			bucket.items = append(bucket.items, item)
 		}
 	}
 	bySlot := map[string][]killMergedItemRow{}
@@ -132,16 +137,9 @@ func killBuildView(data api.KillmailPageData) killDetailView {
 		for index := range group.Rows {
 			row := &group.Rows[index]
 			if row.IsContainer {
-				for _, child := range data.Items {
-					if child.ParentIndex == nil || *child.ParentIndex != row.ItemIndex {
-						continue
-					}
-					// The map above owns merged quantities; keep source order by
-					// visiting only the first occurrence of each type.
-					if merged := children[row.ItemIndex][child.TypeID]; merged != nil {
-						row.Children = append(row.Children, *merged)
-						delete(children[row.ItemIndex], child.TypeID)
-					}
+				if bucket := children[row.ItemIndex]; bucket != nil {
+					row.Children = bucket.items
+					delete(children, row.ItemIndex)
 				}
 				for _, child := range row.Children {
 					group.Dropped += child.Price * float64(child.QuantityDropped)
@@ -314,30 +312,42 @@ func killToolGroups(view killDetailView) []killToolGroup {
 
 func killSameID(a, b *int64) bool { return a != nil && b != nil && *a == *b }
 
-func killWheelSlots(items []api.KillmailItem) []killWheelSlot {
+// The layout is shared by every ship. Keep the display order and ESI flag
+// lookup together so each killmail only visits its items once.
+var wheelSlots, wheelSlotByFlag = func() ([]killWheelSlot, map[int]int) {
 	groups := []struct {
 		name         string
 		first, count int
 	}{{"top", 27, 8}, {"right", 19, 8}, {"bottom", 11, 8}, {"left", 92, 3}, {"sub", 125, 4}}
-	result := make([]killWheelSlot, 0, 31)
+	var slots []killWheelSlot
+	byFlag := make(map[int]int)
 	for _, group := range groups {
-		for index := 0; index < group.count; index++ {
-			slot := killWheelSlot{Group: group.name, Index: index}
-			for itemIndex := range items {
-				item := &items[itemIndex]
-				if item.ParentIndex != nil || item.FlagID != group.first+index {
-					continue
-				}
-				if item.CategoryID != nil && *item.CategoryID == 8 {
-					slot.Ammo = item
-				} else {
-					slot.Item = item
-				}
-			}
-			result = append(result, slot)
+		for index := range group.count {
+			byFlag[group.first+index] = len(slots)
+			slots = append(slots, killWheelSlot{Group: group.name, Index: index})
 		}
 	}
-	return result
+	return slots, byFlag
+}()
+
+func killWheelSlots(items []api.KillmailItem) []killWheelSlot {
+	slots := slices.Clone(wheelSlots)
+	for i := range items {
+		item := &items[i]
+		if item.ParentIndex != nil {
+			continue
+		}
+		index, ok := wheelSlotByFlag[item.FlagID]
+		if !ok {
+			continue
+		}
+		if item.CategoryID != nil && *item.CategoryID == 8 {
+			slots[index].Ammo = item
+		} else {
+			slots[index].Item = item
+		}
+	}
+	return slots
 }
 
 func killWheelPosition(group string, index int) string {
