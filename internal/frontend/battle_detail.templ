@@ -8,7 +8,7 @@ import (
 
 templ battleDetailPage(v battleDetailView) {
 	<article class="go-utility-page battle-detail" data-battle-detail data-controller="battle-detail" data-action="click->battle-detail#click change->battle-detail#change submit->battle-detail#submit popstate@window->battle-detail#popstate pagehide@window->battle-detail#hide pageshow@window->battle-detail#show" data-battle-id={ strconv.FormatInt(v.ID, 10) } data-battle-tab={ v.Tab } data-battle-title={ "Battle in " + v.Data.SystemName + " — " + battleEVEDate(v.Data.Start) }>
-		@templ.JSONScript("battle-header-data", v.Data).WithType("application/json")
+		@templ.JSONScript("battle-header-data", map[string]any{"team_entities": v.Data.Sides}).WithType("application/json")
 		if v.Failed {
 			<div class="glass-panel p-8 text-center">
 				<span class="text-3xl text-gray-600 mb-3">
@@ -83,15 +83,16 @@ templ battleDetailPage(v battleDetailView) {
 			</header>
 			if len(v.Data.Teams)>=2 {
 				<div class="grid grid-cols-1 md:grid-cols-[1fr_auto_1fr] gap-4 mb-6 items-center">
-					@battleTeamCard(v.Data, 0)
+					{{ accents := battlePaletteAccents(v.Data) }}
+					@battleTeamCard(v.Data, accents, 0)
 					<div class="flex flex-col items-center gap-2 px-4">
 						<div class="text-2xl font-bold text-gray-600">VS</div>
-						<div class="w-32 h-2 rounded-full overflow-hidden" style={ "background-color:color-mix(in srgb," + battleTeamColor(v.Data, 1) + " 30%,transparent)" }>
-							<div class="h-full rounded-full" style={ fmt.Sprintf("width:%d%%;background-color:%s", battleEfficiency(v.Data), battleTeamColor(v.Data, 0)) }></div>
+						<div class="w-32 h-2 rounded-full overflow-hidden" style={ "background-color:color-mix(in srgb," + battleTeamColor(accents, 1) + " 30%,transparent)" }>
+							<div class="h-full rounded-full" style={ fmt.Sprintf("width:%d%%;background-color:%s", battleEfficiency(v.Data), battleTeamColor(accents, 0)) }></div>
 						</div>
 						<div class="text-fine text-gray-500 tabular-nums">{ fmt.Sprintf("%d%% — %d%%",battleEfficiency(v.Data),100-battleEfficiency(v.Data)) }</div>
 					</div>
-					@battleTeamCard(v.Data, 1)
+					@battleTeamCard(v.Data, accents, 1)
 				</div>
 			}
 			<nav class="flex overflow-x-auto border-b border-white/[0.08] mb-4 scrollbar-hide" aria-label="Battle sections">
@@ -112,8 +113,8 @@ templ battleDetailPage(v battleDetailView) {
 	</article>
 }
 
-templ battleTeamCard(data battleDetailData, index int) {
-	<section class="battle-team-accent rounded-lg bg-white/[0.04] border p-4" style={ battleTeamStyle(data, index) }>
+templ battleTeamCard(data battleDetailData, accents []string, index int) {
+	<section class="battle-team-accent rounded-lg bg-white/[0.04] border p-4" style={ battleTeamStyle(accents, index) }>
 		<div class="mb-3">
 			<div class="battle-team-heading text-sm font-bold mb-1.5">{ battleSideName(index) }</div>
 			<div class="flex items-center gap-2 min-w-0">
@@ -172,9 +173,10 @@ templ battleTabContent(v battleDetailView) {
 }
 
 templ battleSummary(data battleDetailData) {
+	{{ accents := battlePaletteAccents(data) }}
 	<div class="grid grid-cols-1 md:grid-cols-2 gap-4">
 		for i,team:=range data.Teams {
-			<section class="battle-team-accent rounded-lg bg-white/[0.04] border" style={ battleTeamStyle(data, i) }>
+			<section class="battle-team-accent rounded-lg bg-white/[0.04] border" style={ battleTeamStyle(accents, i) }>
 				<header class="px-4 py-2 border-b border-white/[0.06] bg-white/[0.02]">
 					<div class="flex items-center justify-between">
 						<div class="battle-summary-heading text-fine font-bold uppercase tracking-[0.15em]">{ fmt.Sprintf("Team %d — %d alliances · %d corps",i+1,team.AllianceCount,team.CorpCount) }</div>

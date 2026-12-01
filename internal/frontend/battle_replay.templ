@@ -7,7 +7,7 @@ import (
 
 templ battleReplay(v battleDetailView, s battleReplayState) {
 	<section aria-label="Battle map replay" class="replay space-y-3" data-battle-replay data-controller="battle-replay" data-action="click->battle-replay#click input->battle-replay#input change->battle-replay#change mouseover->battle-replay#hover mouseout->battle-replay#mouseout focusin->battle-replay#hover focusout->battle-replay#focusout visibilitychange@document->battle-replay#visibility pagehide@window->battle-replay#hide">
-		@templ.JSONScript("battle-replay-data", battleReplayPayload(v)).WithType("application/json")
+		@templ.JSONScript("battle-replay-data", battleReplayPayload(v, s)).WithType("application/json")
 		if battleFilterActive(v.Filter) {
 			<div class="glass-panel flex items-center gap-3 p-3 text-xs text-sky-300">
 				Showing losses matching your selected side, class, value and time filters.<a href={ v.path("replay", battleClearFilters()) } data-battle-navigation class="ml-auto underline">Show full battle</a>
@@ -41,11 +41,7 @@ templ battleReplay(v battleDetailView, s battleReplayState) {
 		<div class="replay-stage relative grid overflow-hidden rounded-xl border border-slate-700/40 lg:grid-cols-[minmax(0,1fr)_288px]" data-replay-stage>
 			<svg class="pointer-events-none absolute inset-0 z-20 h-full w-full overflow-visible" data-replay-leader aria-hidden="true"></svg>
 			<div class="replay-space relative min-w-0 overflow-hidden">
-				<svg class="pointer-events-none absolute inset-0 h-full w-full" viewBox="0 0 1000 600" preserveAspectRatio="none" aria-hidden="true">
-					for i:=0;i<130;i++ {
-						<circle cx={ strconv.Itoa((i*7919 + 17) % 1000) } cy={ strconv.Itoa((i*3571 + 31) % 600) } r={ killBoolClass(i%13 == 0, "1.2", "0.55") } fill="#b9d6ff" opacity={ fmt.Sprintf("%.2f", .15+float64(i%5)*.09) }></circle>
-					}
-				</svg>
+				@battleReplayStarsHTML
 				<svg data-replay-plot data-action="pointerdown->battle-replay#down pointermove->battle-replay#move pointerup->battle-replay#up pointercancel->battle-replay#up" viewBox="-1 -0.6 2 1.2" class="relative h-[64vh] min-h-[440px] w-full touch-none" role="img" aria-label="Kill positions in the selected system">
 					<defs>
 						<radialGradient id="replay-sun-glow">
@@ -202,4 +198,12 @@ templ battleReplayLossCard(index int, identity string, total battleLossTotal, ms
 			</span>
 		</div>
 	</div>
+}
+
+templ battleReplayStars() {
+	<svg class="pointer-events-none absolute inset-0 h-full w-full" viewBox="0 0 1000 600" preserveAspectRatio="none" aria-hidden="true">
+		for i:=0;i<130;i++ {
+			<circle cx={ strconv.Itoa((i*7919 + 17) % 1000) } cy={ strconv.Itoa((i*3571 + 31) % 600) } r={ killBoolClass(i%13 == 0, "1.2", "0.55") } fill="#b9d6ff" opacity={ fmt.Sprintf("%.2f", .15+float64(i%5)*.09) }></circle>
+		}
+	</svg>
 }

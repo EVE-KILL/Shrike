@@ -1,6 +1,7 @@
 package frontend
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"math"
@@ -117,10 +118,12 @@ type battleDetailView struct {
 	Filter     battleLossFilter
 	Replay     battleReplayData
 	battle.LossSummary
-	PreparedLosses  bool
+	PreparedReport  bool
+	LegacyTabWire   bool
 	Killlist        api.KilllistPage
 	Composition     battleCompositionData
-	CompositionRows [][]battlePilot
+	CompositionURL  string
+	CompositionRows []battleCompositionWindow
 	Intel           battleIntelData
 	Page, Limit     int
 }
@@ -181,17 +184,17 @@ func (v battleDetailView) endpoint() string {
 	return fmt.Sprintf("/api/battle/%d", v.ID)
 }
 func (v battleDetailView) path(tab string, overrides url.Values) string {
-	q := make(url.Values, len(v.Query))
-	for key, values := range v.Query {
-		q[key] = append([]string{}, values...)
-	}
-	for key, values := range overrides {
-		q.Del(key)
-		for _, value := range values {
-			q.Add(key, value)
+	q := v.Query
+	if len(overrides) != 0 {
+		q = make(url.Values, len(v.Query)+len(overrides))
+		for key, values := range v.Query {
+			q[key] = values
+		}
+		for key, values := range overrides {
+			q[key] = values
 		}
 	}
-	path := fmt.Sprintf("/battle/%d", v.ID)
+	path := "/battle/" + strconv.FormatInt(v.ID, 10)
 	if tab != "summary" {
 		path += "/" + tab
 	}
@@ -257,7 +260,7 @@ func battleClearFilters() url.Values {
 func buildBattleLosses(v *battleDetailView, losses []battle.ReportLoss) {
 	v.LossSummary = battle.SummarizeLosses(v.Data.Start, v.Data.End, v.Data.Sides, losses, v.Filter)
 }
-func (s *site) battleAPI(r *http.Request, path string, query url.Values, out any) (int, error) {
+func (s *site) battleAPI(r *http.Request, path string, query url.Values, out any) (status, size int, err error) {
 	request := r.Clone(r.Context())
 	address := *r.URL
 	address.Path = path
@@ -269,42 +272,24 @@ func (s *site) battleAPI(r *http.Request, path string, query url.Values, out any
 	w := httptest.NewRecorder()
 	s.options.ConflictsAPI.ServeHTTP(w, request)
 	if w.Code != http.StatusOK {
-		return w.Code, fmt.Errorf("battle API returned %d", w.Code)
+		return w.Code, 0, fmt.Errorf("battle API returned %d", w.Code)
 	}
 	if err := json.Unmarshal(w.Body.Bytes(), out); err != nil {
-		return w.Code, fmt.Errorf("decode battle: %w", err)
+		return w.Code, 0, fmt.Errorf("decode battle: %w", err)
 	}
-	return w.Code, nil
+	return w.Code, w.Body.Len(), nil
 }
 func (s *site) readBattleDetail(r *http.Request) (battleDetailView, error) {
 	v, err := parseBattleDetailRoute(r)
 	if err != nil {
 		return v, err
 	}
-	filtered := battleFilterActive(v.Filter)
-	if s.options.BattleReports != nil && v.KillmailID == 0 && (battleTabShowsLossSummary(v.Tab) || v.Tab == "replay" && !filtered) {
-		readReport := s.options.BattleReports.BattleReport
-		if filtered {
-			readReport = s.options.BattleReports.BattleReportWithEvents
-		}
-		report, err := readReport(r.Context(), v.ID)
-		if err != nil {
+	if v.KillmailID == 0 && s.options.BattleReports != nil {
+		if ok, err := s.readPreparedBattleDetail(r.Context(), &v); ok || err != nil {
 			return v, err
 		}
-		if report.Detail != nil {
-			if err := json.Unmarshal(report.Detail, &v.Data); err != nil {
-				return v, err
-			}
-			if filtered {
-				buildBattleLosses(&v, report.Events)
-			} else {
-				v.LossSummary = report.Losses
-			}
-			v.PreparedLosses = true
-			return v, nil
-		}
 	}
-	status, err := s.battleAPI(r, v.endpoint(), nil, &v.Data)
+	status, _, err := s.battleAPI(r, v.endpoint(), nil, &v.Data)
 	if v.KillmailID > 0 && (err != nil || v.Data.Teams == nil && !v.Data.hasRedirect()) {
 		v.Failed = true
 		return v, nil
@@ -314,13 +299,66 @@ func (s *site) readBattleDetail(r *http.Request) (battleDetailView, error) {
 	}
 	return v, err
 }
+
+type battleReportDetailReader interface {
+	BattleReportDetail(context.Context, int64) (json.RawMessage, error)
+}
+
+func (s *site) readPreparedBattleDetail(ctx context.Context, v *battleDetailView) (bool, error) {
+	reports := s.options.BattleReports
+	filtered := battleFilterActive(v.Filter)
+	if !battleTabShowsLossSummary(v.Tab) {
+		if reader, ok := reports.(battleReportDetailReader); ok {
+			detail, err := reader.BattleReportDetail(ctx, v.ID)
+			if err != nil || len(detail) == 0 {
+				return false, err
+			}
+			v.PreparedReport = true
+			return true, json.Unmarshal(detail, &v.Data)
+		}
+		if v.Tab != "replay" || filtered {
+			return false, nil
+		}
+	}
+	read := reports.BattleReport
+	if filtered {
+		read = reports.BattleReportWithEvents
+	}
+	report, err := read(ctx, v.ID)
+	if err != nil || len(report.Detail) == 0 {
+		return false, err
+	}
+	if err := json.Unmarshal(report.Detail, &v.Data); err != nil {
+		return false, err
+	}
+	v.PreparedReport = true
+	if filtered {
+		buildBattleLosses(v, report.Events)
+	} else if v.Tab != "replay" {
+		v.LossSummary = report.Losses
+	}
+	return true, nil
+}
+
 func (s *site) loadBattleTab(r *http.Request, v *battleDetailView) {
 	if v.Failed || v.Tab == "comments" {
 		return
 	}
 	if v.Tab == "composition" {
-		if _, err := s.battleAPI(r, v.endpoint()+"/composition", nil, &v.Composition); err != nil {
+		path := v.endpoint() + "/composition"
+		_, size, err := s.battleAPI(r, path, nil, &v.Composition)
+		if err != nil {
 			v.Error = "Unable to load composition."
+			return
+		}
+		if len(v.Composition.Teams) < 2 {
+			return
+		}
+		// Avoid embedding a second copy of large rosters after rendering the
+		// initial tables. The controller reads the same cached API on demand.
+		const inlineLimit = 256 << 10
+		if !v.LegacyTabWire && size > inlineLimit {
+			v.CompositionURL = path
 		}
 		for _, team := range v.Composition.Teams {
 			v.CompositionRows = append(v.CompositionRows, battleCompositionInitialRows(team, v.Filter.Group))
@@ -328,12 +366,12 @@ func (s *site) loadBattleTab(r *http.Request, v *battleDetailView) {
 		return
 	}
 	if v.Tab == "intel" {
-		if _, err := s.battleAPI(r, v.endpoint()+"/intel", nil, &v.Intel); err != nil {
+		if _, _, err := s.battleAPI(r, v.endpoint()+"/intel", nil, &v.Intel); err != nil {
 			v.Error = "Unable to load intelligence."
 		}
 		return
 	}
-	if v.Tab == "replay" || battleTabShowsLossSummary(v.Tab) && !v.PreparedLosses {
+	if v.Tab == "replay" || battleTabShowsLossSummary(v.Tab) && !v.PreparedReport {
 		if err := s.readBattleTabLosses(r, v); err != nil {
 			v.Error = "Unable to load battle losses."
 			return
@@ -348,10 +386,14 @@ func (s *site) loadBattleTab(r *http.Request, v *battleDetailView) {
 
 func (s *site) readBattleTabLosses(r *http.Request, v *battleDetailView) error {
 	if v.Tab == "replay" || s.options.BattleReports == nil {
-		if _, err := s.battleAPI(r, v.endpoint()+"/replay", nil, &v.Replay); err != nil {
+		if _, _, err := s.battleAPI(r, v.endpoint()+"/replay", nil, &v.Replay); err != nil {
 			return err
 		}
-		buildBattleLosses(v, v.Replay.Kills)
+		if v.Tab == "replay" {
+			v.filterReplayLosses()
+		} else {
+			buildBattleLosses(v, v.Replay.Kills)
+		}
 		return nil
 	}
 	losses, err := s.options.BattleReports.BattleLosses(r.Context(), v.ID, v.KillmailID)
@@ -379,7 +421,7 @@ func (s *site) readBattleKillfeed(r *http.Request, v *battleDetailView) error {
 		}
 		q.Set("after", cursor)
 	}
-	_, err := s.battleAPI(r, v.endpoint()+"/killlist", q, &v.Killlist)
+	_, _, err := s.battleAPI(r, v.endpoint()+"/killlist", q, &v.Killlist)
 	return err
 }
 func battleTeamTopName(team battleTeam) string {
@@ -421,19 +463,19 @@ func battlePaletteAccents(data battleDetailData) []string {
 	}
 	return nil
 }
-func battleTeamColor(data battleDetailData, index int) string {
-	if colors := battlePaletteAccents(data); len(colors) == 2 {
-		return colors[index]
+func battleTeamColor(accents []string, index int) string {
+	if index < len(accents) {
+		return accents[index]
 	}
 	if index == 0 {
 		return "var(--color-error)"
 	}
 	return "var(--color-brand-primary)"
 }
-func battleTeamStyle(data battleDetailData, index int) string {
-	accent := battleTeamColor(data, index)
+func battleTeamStyle(accents []string, index int) string {
+	accent := battleTeamColor(accents, index)
 	summary := accent
-	if battlePaletteAccents(data) == nil {
+	if accents == nil {
 		summary = "color-mix(in srgb," + accent + " 80%,transparent)"
 	}
 	return "--battle-accent:" + accent + ";--battle-summary-accent:" + summary
@@ -569,17 +611,27 @@ func (s *site) battlePage(w http.ResponseWriter, r *http.Request) {
 			return Page{RedirectPath: v.path(v.Tab, url.Values{"killmail": nil})}, nil
 		}
 		s.loadBattleTab(r, &v)
-		var ttl time.Duration
-		if r.URL.RawQuery == "" && (v.Tab == "summary" || v.PreparedLosses) && !v.Failed && v.Error == "" {
-			ttl = time.Minute
-			if end, err := time.Parse(time.RFC3339Nano, v.Data.End); err == nil &&
-				v.PreparedLosses && !v.Data.Custom && time.Since(end) > 14*24*time.Hour {
-				ttl = 15 * time.Minute
-			}
-		}
-		return Page{Metadata: battleMetadata(v), Content: battleDetailPage(v), SharedCacheTTL: ttl}, nil
+		return Page{Metadata: battleMetadata(v), Content: battleDetailPage(v), SharedCacheTTL: v.cacheTTL(r)}, nil
 	}).ServeHTTP(w, r)
 }
+func (v battleDetailView) cacheTTL(r *http.Request) time.Duration {
+	if r.URL.RawQuery != "" || r.URL.ForceQuery || v.KillmailID != 0 || v.Failed || v.Error != "" || !v.PreparedReport && v.Tab != "summary" {
+		return 0
+	}
+	end, err := time.Parse(time.RFC3339Nano, v.Data.End)
+	if !v.PreparedReport || v.Data.Custom || err != nil || time.Since(end) <= 14*24*time.Hour {
+		return time.Minute
+	}
+	switch v.Tab {
+	case "comments":
+		return time.Minute
+	case "intel":
+		return 5 * time.Minute // Match the role intelligence API cache.
+	default:
+		return 15 * time.Minute
+	}
+}
+
 func (s *site) battleTabFragment(w http.ResponseWriter, r *http.Request) {
 	v, err := s.readBattleDetail(r)
 	if err == ErrNotFound {
@@ -589,6 +641,12 @@ func (s *site) battleTabFragment(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		http.Error(w, "Unable to load battle", http.StatusServiceUnavailable)
 		return
+	}
+	if v.Tab == "replay" || v.Tab == "composition" {
+		// Controllers from an already-open page can request a fragment after
+		// deployment. Keep their original inline JSON until they negotiate v2.
+		v.LegacyTabWire = v.Query.Get("wire") != "2"
+		v.Query.Del("wire")
 	}
 	s.loadBattleTab(r, &v)
 	w.Header().Set("Cache-Control", "private, no-store")

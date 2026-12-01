@@ -67,20 +67,23 @@ func registerBattleAnalysisRoutes(a huma.API, opts Options) {
 	}
 }
 
+type battleWindowReader func(context.Context, Database, int32) (*conflictBattleWindow, map[string]any, error)
+
 func resolveConflictBattleWindow(
 	ctx context.Context,
 	opts Options,
 	req *legacyRequest,
 	killmailMode bool,
+	readSaved battleWindowReader,
 ) (*conflictBattleWindow, error) {
 	id, err := parseID(req.Param("id"))
 	if err != nil {
 		return nil, apiError(http.StatusBadRequest, "Invalid ID")
 	}
-	return resolveConflictBattleID(ctx, opts, id, killmailMode)
+	return resolveConflictBattleID(ctx, opts, id, killmailMode, readSaved)
 }
 
-func resolveConflictBattleID(ctx context.Context, opts Options, id int64, killmailMode bool) (*conflictBattleWindow, error) {
+func resolveConflictBattleID(ctx context.Context, opts Options, id int64, killmailMode bool, readSaved battleWindowReader) (*conflictBattleWindow, error) {
 	if id <= 0 {
 		return nil, apiError(http.StatusBadRequest, "Invalid ID")
 	}
@@ -88,7 +91,7 @@ func resolveConflictBattleID(ctx context.Context, opts Options, id int64, killma
 		if id > pgInt4Max {
 			return nil, apiError(http.StatusBadRequest, "Invalid ID")
 		}
-		window, _, err := loadSavedConflictBattleWindow(ctx, opts.DB, int32(id))
+		window, _, err := readSaved(ctx, opts.DB, int32(id))
 		if err != nil {
 			return nil, err
 		}
@@ -102,7 +105,7 @@ func resolveConflictBattleID(ctx context.Context, opts Options, id int64, killma
 		return nil, err
 	}
 	if redirectID != 0 {
-		saved, _, loadErr := loadSavedConflictBattleWindow(ctx, opts.DB, redirectID)
+		saved, _, loadErr := readSaved(ctx, opts.DB, redirectID)
 		if loadErr != nil {
 			return nil, loadErr
 		}
@@ -120,21 +123,26 @@ func battleKilllistHandler(opts Options, killmailMode bool) legacyHandler {
 			return filteredBattleKilllist(ctx, opts, req, killmailMode)
 		}
 		window, err := resolveConflictBattleWindow(
-			ctx, opts, req, killmailMode,
+			ctx, opts, req, killmailMode, loadSavedConflictBattleBounds,
 		)
 		if err != nil {
 			return legacyPayload{}, err
 		}
-		return loadConflictKilllist(
-			ctx, opts.DB, req.Query,
-			[]string{
-				"k.solar_system_id = ANY($1::int[])",
-				"k.killmail_time >= $2",
-				"k.killmail_time <= $3",
-			},
-			[]any{window.SystemIDs, window.Start, window.End},
-		)
+		where, args := battleKilllistBounds(window)
+		return loadConflictKilllist(ctx, opts.DB, req.Query, where, args)
 	}
+}
+
+// A scalar system equality lets PostgreSQL page the system/time index in
+// order. With ANY($1), a generic plan joins every loss before sorting.
+func battleKilllistBounds(window *conflictBattleWindow) ([]string, []any) {
+	systemPredicate := "k.solar_system_id = ANY($1::int[])"
+	var systems any = window.SystemIDs
+	if len(window.SystemIDs) == 1 {
+		systemPredicate, systems = "k.solar_system_id = $1", window.SystemIDs[0]
+	}
+	return []string{systemPredicate, "k.killmail_time >= $2", "k.killmail_time <= $3"},
+		[]any{systems, window.Start, window.End}
 }
 
 // Filter the complete adjusted loss set before regular killlist pagination.
@@ -162,7 +170,7 @@ func filteredBattleKilllist(ctx context.Context, opts Options, req *legacyReques
 		}
 		filter.MinISK = minISK
 	}
-	window, losses, victimSide, err := readBattleKilllistLosses(ctx, opts, req, killmailMode)
+	window, losses, victimSide, err := readBattleKilllistLosses(ctx, opts, req, killmailMode, filter.Side != nil)
 	if err != nil {
 		return legacyPayload{}, err
 	}
@@ -178,9 +186,9 @@ func filteredBattleKilllist(ctx context.Context, opts Options, req *legacyReques
 			prices[loss.ID] = loss.Value
 		}
 	}
+	where, args := battleKilllistBounds(window)
 	result, err := loadConflictKilllist(ctx, opts.DB, query,
-		[]string{"k.solar_system_id = ANY($1::int[])", "k.killmail_time >= $2", "k.killmail_time <= $3", "k.killmail_id = ANY($4::bigint[])"},
-		[]any{window.SystemIDs, window.Start, window.End, ids})
+		append(where, "k.killmail_id = ANY($4::bigint[])"), append(args, ids))
 	if err != nil {
 		return legacyPayload{}, err
 	}
@@ -190,7 +198,7 @@ func filteredBattleKilllist(ctx context.Context, opts Options, req *legacyReques
 	return result, nil
 }
 
-func readBattleKilllistLosses(ctx context.Context, opts Options, req *legacyRequest, killmailMode bool) (*conflictBattleWindow, []battle.ReportLoss, func(battle.ReportLoss) int, error) {
+func readBattleKilllistLosses(ctx context.Context, opts Options, req *legacyRequest, killmailMode, withSide bool) (*conflictBattleWindow, []battle.ReportLoss, func(battle.ReportLoss) int, error) {
 	if !killmailMode {
 		id, err := parseConflictID(req)
 		if err != nil {
@@ -211,18 +219,26 @@ func readBattleKilllistLosses(ctx context.Context, opts Options, req *legacyRequ
 				return nil, nil, nil, err
 			}
 			window := &conflictBattleWindow{SystemIDs: []int32{detail.SystemID}, Start: detail.Start, End: detail.End}
-			return window, prepared.Events, func(loss battle.ReportLoss) int {
-				return battle.VictimSide(loss, detail.Sides)
-			}, nil
+			if !withSide {
+				return window, prepared.Events, nil, nil
+			}
+			return window, prepared.Events, battle.NewSideLookup(detail.Sides).VictimSide, nil
 		}
 	}
-	window, err := resolveConflictBattleWindow(ctx, opts, req, killmailMode)
+	readWindow := loadSavedConflictBattleBounds
+	if withSide {
+		readWindow = loadSavedConflictBattleWindow
+	}
+	window, err := resolveConflictBattleWindow(ctx, opts, req, killmailMode, readWindow)
 	if err != nil {
 		return nil, nil, nil, err
 	}
 	losses, err := readBattleLosses(ctx, opts, window)
 	if err != nil {
 		return nil, nil, nil, err
+	}
+	if !withSide {
+		return window, losses, nil, nil
 	}
 	allianceTeams := battleAllianceTeams(window.Assignment)
 	return window, losses, func(loss battle.ReportLoss) int {
@@ -257,7 +273,7 @@ func battleReplayHandler(opts Options, killmailMode bool) legacyHandler {
 				return jsonPayload(map[string]any{"kills": events, "landmarks": landmarks}), nil
 			}
 		}
-		window, err := resolveConflictBattleWindow(ctx, opts, req, killmailMode)
+		window, err := resolveConflictBattleWindow(ctx, opts, req, killmailMode, loadSavedConflictBattleBounds)
 		if err != nil {
 			return legacyPayload{}, err
 		}
@@ -392,7 +408,7 @@ func loadBattleLossRows(ctx context.Context, opts Options, window *conflictBattl
 func battleTimelineHandler(opts Options, killmailMode bool) legacyHandler {
 	return func(ctx context.Context, req *legacyRequest) (legacyPayload, error) {
 		window, err := resolveConflictBattleWindow(
-			ctx, opts, req, killmailMode,
+			ctx, opts, req, killmailMode, loadSavedConflictBattleBounds,
 		)
 		if err != nil {
 			return legacyPayload{}, err
@@ -423,7 +439,7 @@ func battleMostValuableHandler(
 ) legacyHandler {
 	return func(ctx context.Context, req *legacyRequest) (legacyPayload, error) {
 		window, err := resolveConflictBattleWindow(
-			ctx, opts, req, killmailMode,
+			ctx, opts, req, killmailMode, loadSavedConflictBattleWindow,
 		)
 		if err != nil {
 			return legacyPayload{}, err
@@ -552,38 +568,28 @@ func loadConflictPriceDeltas(
 	if len(typeIDs) == 0 {
 		return map[int32]float64{}, nil
 	}
-	rows, err := queryMapsConcurrent(ctx, db,
-		databaseQuery{
-			SQL: `SELECT DISTINCT ON (type_id) type_id, price
-			      FROM custom_prices
-			      WHERE type_id = ANY($1::int[])
-			      ORDER BY type_id, date DESC`,
-			Args: []any{typeIDs},
-		},
-		databaseQuery{
-			SQL: `SELECT DISTINCT ON (type_id) type_id, average
-			      FROM prices
-			      WHERE type_id = ANY($1::int[])
-			        AND region_id = 10000002
-			        AND date <= $2::date
-			      ORDER BY type_id, date DESC`,
-			Args: []any{typeIDs, at},
-		},
-	)
+	// Only hulls with a custom price can have a delta. Seek the last market
+	// price at the end of the fight for those hulls alone.
+	rows, err := queryMaps(ctx, db, `
+		SELECT custom.type_id, custom.price, market.average
+		FROM (
+			SELECT DISTINCT ON (type_id) type_id, price FROM custom_prices
+			WHERE type_id = ANY($1::int[])
+			ORDER BY type_id, date DESC
+		) custom
+		LEFT JOIN LATERAL (
+			SELECT average FROM prices
+			WHERE type_id = custom.type_id AND region_id = 10000002
+			  AND date <= $2::date
+			ORDER BY date DESC LIMIT 1
+		) market ON true`, typeIDs, at)
 	if err != nil {
 		return nil, err
 	}
-	market := map[int32]float64{}
-	for _, row := range rows[1] {
-		market[int32(conflictInt(row, "type_id"))] =
-			conflictFloat(row, "average")
-	}
-	deltas := map[int32]float64{}
-	for _, row := range rows[0] {
-		id := int32(conflictInt(row, "type_id"))
-		delta := conflictFloat(row, "price") - market[id]
-		if delta != 0 {
-			deltas[id] = delta
+	deltas := make(map[int32]float64, len(rows))
+	for _, row := range rows {
+		if delta := conflictFloat(row, "price") - conflictFloat(row, "average"); delta != 0 {
+			deltas[int32(conflictInt(row, "type_id"))] = delta
 		}
 	}
 	return deltas, nil
@@ -611,15 +617,56 @@ func conflictBattleAssignmentEntities(
 	return corporations, alliances
 }
 
-// Attacker lateral lookups below deliberately retain OFFSET 0; see
-// loadConflictBattleAttackers for the repeated time-bitmap planner regression.
+// Fetch the selected kills' player attackers in one batched primary-key
+// lookup. Keep the time condition outside the subquery so the planner cannot
+// repeatedly scan the global attacker time index for individual kills.
+const battlePilotAttackersSQL = `
+	FROM (
+		SELECT character_id, corporation_id, alliance_id, ship_type_id,
+		       ship_group_id, damage_done, killmail_time
+		FROM killmail_attackers
+		WHERE killmail_id = ANY(ARRAY(SELECT killmail_id FROM battle_kills))
+		  AND character_id IS NOT NULL AND ship_type_id IS NOT NULL
+		OFFSET 0
+	) attacker
+	WHERE attacker.killmail_time >= $2 AND attacker.killmail_time <= $3`
+
+// Both analyses have one row per participating pilot or hull. Read the
+// referenced labels in batches so every pilot in a fleet can reuse a ship,
+// corporation or alliance lookup.
+const battlePilotNamesSQL = `,
+	character_names AS MATERIALIZED (
+		SELECT character_id, name FROM characters
+		WHERE character_id = ANY(ARRAY(SELECT character_id FROM participants))
+	), corporation_names AS MATERIALIZED (
+		SELECT corporation_id, name FROM corporations
+		WHERE corporation_id = ANY(ARRAY(SELECT corporation_id FROM participants))
+	), alliance_names AS MATERIALIZED (
+		SELECT alliance_id, name FROM alliances
+		WHERE alliance_id = ANY(ARRAY(SELECT alliance_id FROM participants))
+	), ship_names AS MATERIALIZED (
+		SELECT type_id, name FROM inv_types
+		WHERE type_id = ANY(ARRAY(SELECT ship_type_id FROM participants))
+	), group_names AS MATERIALIZED (
+		SELECT group_id, name FROM inv_groups
+		WHERE group_id = ANY(ARRAY(SELECT ship_group_id FROM participants))
+	)
+	SELECT pilot.*, character.name AS character_name, corporation.name AS corporation_name,
+	       alliance.name AS alliance_name, ship.name AS ship_name, ship_group.name AS ship_group_name
+	FROM participants pilot
+	LEFT JOIN character_names character ON character.character_id = pilot.character_id
+	LEFT JOIN corporation_names corporation ON corporation.corporation_id = pilot.corporation_id
+	LEFT JOIN alliance_names alliance ON alliance.alliance_id = pilot.alliance_id
+	LEFT JOIN ship_names ship ON ship.type_id = pilot.ship_type_id
+	LEFT JOIN group_names ship_group ON ship_group.group_id = pilot.ship_group_id`
+
 func battleCompositionHandler(
 	opts Options,
 	killmailMode bool,
 ) legacyHandler {
 	return func(ctx context.Context, req *legacyRequest) (legacyPayload, error) {
 		window, err := resolveConflictBattleWindow(
-			ctx, opts, req, killmailMode,
+			ctx, opts, req, killmailMode, loadSavedConflictBattleWindow,
 		)
 		if err != nil {
 			return legacyPayload{}, err
@@ -640,18 +687,7 @@ func battleCompositionHandler(
 				       attacker.ship_group_id,
 				       SUM(COALESCE(attacker.damage_done, 0))::bigint
 				           AS damage_done
-                FROM battle_kills kill
-                CROSS JOIN LATERAL (
-                    SELECT character_id, corporation_id, alliance_id,
-                           ship_type_id, ship_group_id, damage_done, killmail_time
-                    FROM killmail_attackers
-                    WHERE killmail_id = kill.killmail_id
-                    OFFSET 0
-                ) attacker
-				WHERE attacker.character_id IS NOT NULL
-				  AND attacker.ship_type_id IS NOT NULL
-				  AND attacker.killmail_time >= $2
-				  AND attacker.killmail_time <= $3
+`+battlePilotAttackersSQL+`
 				GROUP BY attacker.character_id, attacker.corporation_id,
 				         attacker.alliance_id, attacker.ship_type_id,
 				         attacker.ship_group_id
@@ -673,7 +709,7 @@ func battleCompositionHandler(
 				         victim_alliance_id, victim_ship_type_id,
 				         victim_ship_group_id
 			),
-			combined AS (
+			participants AS (
 				SELECT COALESCE(attacker.character_id, loss.character_id)
 				           AS character_id,
 				       COALESCE(attacker.corporation_id, loss.corporation_id)
@@ -692,21 +728,7 @@ func battleCompositionHandler(
 				FULL OUTER JOIN losses_agg loss
 				  ON loss.character_id = attacker.character_id
 				 AND loss.ship_type_id = attacker.ship_type_id
-			)
-			SELECT combined.*, character.name AS character_name,
-			       corporation.name AS corporation_name,
-			       alliance.name AS alliance_name, type.name AS ship_name,
-			       ship_group.name AS ship_group_name
-			FROM combined
-			LEFT JOIN characters character
-			  ON character.character_id = combined.character_id
-			LEFT JOIN corporations corporation
-			  ON corporation.corporation_id = combined.corporation_id
-			LEFT JOIN alliances alliance
-			  ON alliance.alliance_id = combined.alliance_id
-			LEFT JOIN inv_types type ON type.type_id = combined.ship_type_id
-			LEFT JOIN inv_groups ship_group
-			  ON ship_group.group_id = combined.ship_group_id`,
+			)`+battlePilotNamesSQL,
 			window.SystemIDs, window.Start, window.End,
 		)
 		if err != nil {
@@ -863,7 +885,7 @@ func aggregateBattleComposition(
 func battleIntelHandler(opts Options, killmailMode bool) legacyHandler {
 	return func(ctx context.Context, req *legacyRequest) (legacyPayload, error) {
 		window, err := resolveConflictBattleWindow(
-			ctx, opts, req, killmailMode,
+			ctx, opts, req, killmailMode, loadSavedConflictBattleWindow,
 		)
 		if err != nil {
 			return legacyPayload{}, err
@@ -902,18 +924,7 @@ func loadBattleIntelPilots(
 			       attacker.ship_group_id,
 			       SUM(COALESCE(attacker.damage_done, 0))::bigint
 			           AS ship_damage
-            FROM battle_kills kill
-            CROSS JOIN LATERAL (
-                SELECT character_id, corporation_id, alliance_id,
-                       ship_type_id, ship_group_id, damage_done, killmail_time
-                FROM killmail_attackers
-                WHERE killmail_id = kill.killmail_id
-                OFFSET 0
-            ) attacker
-			WHERE attacker.character_id IS NOT NULL
-			  AND attacker.ship_type_id IS NOT NULL
-			  AND attacker.killmail_time >= $2
-			  AND attacker.killmail_time <= $3
+`+battlePilotAttackersSQL+`
 			GROUP BY attacker.character_id, attacker.corporation_id,
 			         attacker.alliance_id, attacker.ship_type_id,
 			         attacker.ship_group_id
@@ -922,7 +933,7 @@ func loadBattleIntelPilots(
 			SELECT DISTINCT ON (character_id)
 			       character_id, corporation_id, alliance_id,
 			       ship_type_id, ship_group_id, ship_damage,
-			       SUM(ship_damage) OVER (PARTITION BY character_id)
+			       (SUM(ship_damage) OVER (PARTITION BY character_id))::bigint
 			           AS damage_done
 			FROM attacker_ships
 			ORDER BY character_id, ship_damage DESC, ship_type_id
@@ -946,31 +957,20 @@ func loadBattleIntelPilots(
 			ORDER BY victim_character_id,
 			         victim_damage_taken DESC NULLS LAST
 		),
-		participants AS (
+		pilots AS (
 			SELECT character_id, corporation_id, alliance_id,
 			       ship_type_id, ship_group_id, damage_done
 			FROM attackers
 			UNION ALL
 			SELECT * FROM victims
-		)
-		SELECT participant.*, character.name AS character_name,
-		       corporation.name AS corporation_name,
-		       alliance.name AS alliance_name, type.name AS ship_name,
-		       ship_group.name AS ship_group_name,
-		       EXISTS (
+		),
+		participants AS (
+			SELECT pilot.*, EXISTS (
 				SELECT 1 FROM battle_kills death
-				WHERE death.victim_character_id = participant.character_id
-		       ) AS died
-		FROM participants participant
-		LEFT JOIN characters character
-		  ON character.character_id = participant.character_id
-		LEFT JOIN corporations corporation
-		  ON corporation.corporation_id = participant.corporation_id
-		LEFT JOIN alliances alliance
-		  ON alliance.alliance_id = participant.alliance_id
-		LEFT JOIN inv_types type ON type.type_id = participant.ship_type_id
-		LEFT JOIN inv_groups ship_group
-		  ON ship_group.group_id = participant.ship_group_id`,
+				WHERE death.victim_character_id = pilot.character_id
+			) AS died
+			FROM pilots pilot
+		)`+battlePilotNamesSQL,
 		window.SystemIDs, window.Start, window.End,
 	)
 }

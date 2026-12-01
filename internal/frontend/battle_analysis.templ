@@ -6,8 +6,17 @@ import (
 )
 
 templ battleComposition(v battleDetailView) {
-	<section data-battle-composition data-controller="battle-composition" data-action="click->battle-composition#click input->battle-composition#input change->battle-composition#change">
-		@templ.JSONScript("battle-composition-data", v.Composition).WithType("application/json")
+	<section
+		data-battle-composition
+		if v.CompositionURL != "" {
+			data-battle-composition-url={ v.CompositionURL }
+		}
+		data-controller="battle-composition"
+		data-action="click->battle-composition#click input->battle-composition#input change->battle-composition#change pagehide@window->battle-composition#hide pageshow@window->battle-composition#show"
+	>
+		if v.CompositionURL == "" {
+			@templ.JSONScript("battle-composition-data", v.Composition).WithType("application/json")
+		}
 		<div class="mb-4 grid gap-3 sm:grid-cols-2">
 			for i,t:=range v.Composition.Teams {
 				@battleCompositionSummary(t, i)
@@ -32,6 +41,12 @@ templ battleComposition(v battleDetailView) {
 			</label>
 			<button type="button" class="ml-auto text-xs text-sky-300" data-battle-composition-reset>Reset filters</button>
 		</div>
+		if v.CompositionURL != "" {
+			<div data-battle-composition-feedback hidden class="glass-panel mb-3 p-3 text-xs">
+				<span role="status" data-battle-composition-status></span>
+				<button type="button" class="ml-2 underline" data-battle-composition-retry hidden>Retry</button>
+			</div>
+		}
 		<div class="flex gap-1 mb-4">
 			for _,view:=range []struct{ID,Label,Icon string}{{"individuals","Pilots","users"},{"by_ship","By Ship","rocket"},{"by_group","By Group","layers"}} {
 				<button type="button" data-battle-composition-view={ view.ID } aria-pressed={ strconv.FormatBool(view.ID == "individuals") } class={ "flex items-center gap-1.5 px-3 py-1.5 rounded-md text-xs font-medium transition-colors cursor-pointer " + killBoolClass(view.ID == "individuals", "bg-blue-500/10 text-blue-400", "text-gray-500 hover:text-blue-400 hover:bg-blue-500/[0.04]") }>
@@ -46,10 +61,10 @@ templ battleComposition(v battleDetailView) {
 		} else {
 			<div class="grid grid-cols-1 md:grid-cols-2 gap-4">
 				for i:=range v.Composition.Teams {
-					<section class={ "rounded-lg bg-white/[0.04] border p-3 " + battleTeamBorder(i) } data-battle-composition-team={ strconv.Itoa(i) }>
+					<section class={ "rounded-lg bg-white/[0.04] border p-3 " + battleTeamBorder(i) } data-battle-composition-team={ strconv.Itoa(i) } data-battle-initial-pilot-count={ strconv.Itoa(v.CompositionRows[i].Total) }>
 						<header class="flex items-center justify-between mb-3 pb-2 border-b border-white/[0.06]">
 							<h3 class={ "text-sm font-bold " + battleTeamAccent(i) }>{ battleSideName(i) }</h3>
-							<div class="text-fine text-gray-500" data-battle-composition-count>{ fmt.Sprintf("%s pilots",fullNumber(float64(len(v.CompositionRows[i])))) }</div>
+							<div class="text-fine text-gray-500" data-battle-composition-count>{ fmt.Sprintf("%s pilots",fullNumber(float64(v.CompositionRows[i].Total))) }</div>
 						</header>
 						<div data-battle-individual-table>
 							<table class="w-full text-xs table-fixed">
@@ -77,8 +92,8 @@ templ battleComposition(v battleDetailView) {
 									</tr>
 								</thead>
 								<tbody data-battle-composition-individuals>
-									for _,pilot:=range v.CompositionRows[i][:min(500,len(v.CompositionRows[i]))] {
-										@battleCompositionPilot(pilot)
+									for _, row := range v.CompositionRows[i].Rows {
+										@battleCompositionPilot(v.Composition.Teams[i].Individuals[row])
 									}
 								</tbody>
 							</table>

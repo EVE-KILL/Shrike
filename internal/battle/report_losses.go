@@ -65,6 +65,40 @@ type LossSummary struct {
 	LossCount          int
 }
 
+// SideLookup indexes a report's memberships once when classifying many losses.
+type SideLookup struct {
+	corporations map[int64]int
+	alliances    map[int64]int
+}
+
+func NewSideLookup(sides []ReportSide) SideLookup {
+	lookup := SideLookup{corporations: make(map[int64]int), alliances: make(map[int64]int)}
+	// Earlier sides win duplicate memberships, as they do in VictimSide.
+	for i := len(sides) - 1; i >= 0; i-- {
+		for _, id := range sides[i].Corps {
+			if id > 0 {
+				lookup.corporations[id] = i
+			}
+		}
+		for _, id := range sides[i].Alliances {
+			if id > 0 {
+				lookup.alliances[id] = i
+			}
+		}
+	}
+	return lookup
+}
+
+func (lookup SideLookup) VictimSide(k ReportLoss) int {
+	if side, ok := lookup.corporations[k.CorpID]; ok {
+		return side
+	}
+	if side, ok := lookup.alliances[k.AllianceID]; ok {
+		return side
+	}
+	return -1
+}
+
 func VictimSide(k ReportLoss, sides []ReportSide) int {
 	for i, side := range sides {
 		for _, id := range side.Corps {
@@ -120,6 +154,9 @@ func SummarizeLosses(startTime, endTime string, sides []ReportSide, kills []Repo
 		v.Bins[i] = LossBin{Start: start + int64(i)*step, End: binEnd, Sides: make([]LossTotal, len(sides)+1)}
 	}
 	groups := map[int64]string{}
+	lookup := NewSideLookup(sides)
+	const biggestCount = 6
+	v.Biggest = make([]ReportLoss, 0, min(len(kills), biggestCount))
 	for _, k := range kills {
 		if k.GroupID > 0 {
 			name := k.GroupName
@@ -129,12 +166,24 @@ func SummarizeLosses(startTime, endTime string, sides []ReportSide, kills []Repo
 			groups[k.GroupID] = name
 		}
 		t := reportTimeMS(k.Time)
-		side := VictimSide(k, sides)
+		side := lookup.VictimSide(k)
 		if !filter.matches(k, side, t) {
 			continue
 		}
 		v.Filtered = append(v.Filtered, k)
 		v.LossISK += k.Value
+		// Keep only the six largest losses; tied losses retain input order.
+		if len(v.Biggest) < biggestCount || k.Value > v.Biggest[biggestCount-1].Value {
+			if len(v.Biggest) < biggestCount {
+				v.Biggest = append(v.Biggest, ReportLoss{})
+			}
+			i := len(v.Biggest) - 1
+			for i > 0 && k.Value > v.Biggest[i-1].Value {
+				v.Biggest[i] = v.Biggest[i-1]
+				i--
+			}
+			v.Biggest[i] = k
+		}
 		if k.GroupID == 30 || k.GroupID == 659 {
 			v.Supers = append(v.Supers, k)
 		}
@@ -159,9 +208,6 @@ func SummarizeLosses(startTime, endTime string, sides []ReportSide, kills []Repo
 	}
 	sort.Slice(v.Groups, func(i, j int) bool { return v.Groups[i].Name < v.Groups[j].Name })
 	v.LossCount = len(v.Filtered)
-	v.Biggest = append([]ReportLoss{}, v.Filtered...)
-	sort.SliceStable(v.Biggest, func(i, j int) bool { return v.Biggest[i].Value > v.Biggest[j].Value })
-	v.Biggest = v.Biggest[:min(6, len(v.Biggest))]
 	v.Busiest = v.Bins[0]
 	v.PeakCount, v.PeakISK = 1, 1
 	for _, bin := range v.Bins {

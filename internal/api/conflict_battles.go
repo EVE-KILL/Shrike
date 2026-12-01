@@ -15,6 +15,7 @@ import (
 
 	"github.com/danielgtaylor/huma/v2"
 	"github.com/eve-kill/shrike/internal/battle"
+	"github.com/jackc/pgx/v5"
 	"golang.org/x/sync/errgroup"
 )
 
@@ -595,27 +596,44 @@ func killmailBattleHandler(opts Options) legacyHandler {
 	}
 }
 
-type killmailBattleResolution struct {
-	Window   *conflictBattleWindow
-	BattleID int32
+// Cache the small seed lookup independently from the team data shared by
+// every kill that resolves to the same clipped battle window.
+type killmailBattleRange struct {
+	BattleID            int32
+	SystemID            int32
+	RegionID            int32
+	Start, End          time.Time
+	FirstKill, LastKill time.Time
+	Missing             string
 }
 
-// The detail, tabs and replay all start from the same public killmail.
 func readKillmailBattle(ctx context.Context, opts Options, killmailID int64) (*conflictBattleWindow, int32, error) {
+	if killmailID <= 0 || killmailID > math.MaxInt32 {
+		return nil, 0, apiError(http.StatusNotFound, "Killmail not found")
+	}
 	reader := newCachedHomepageReader(opts.DB, nil, opts.responseCache, opts.Commit)
-	key := fmt.Sprintf("killmail-battle:%d", killmailID)
-	result, err := cachedHomepage(ctx, reader, key, 30*time.Second, func(ctx context.Context) (killmailBattleResolution, error) {
-		window, id, err := detectConflictKillmailBattle(ctx, opts.DB, killmailID)
-		return killmailBattleResolution{Window: window, BattleID: id}, err
+	seedKey := fmt.Sprintf("killmail-battle-range:%d", killmailID)
+	span, err := cachedHomepage(ctx, reader, seedKey, 30*time.Second, func(ctx context.Context) (killmailBattleRange, error) {
+		return findKillmailBattleRange(ctx, opts.DB, killmailID)
 	})
-	return result.Window, result.BattleID, err
+	if err != nil || span.BattleID != 0 {
+		return nil, span.BattleID, err
+	}
+	if span.Missing != "" {
+		return nil, 0, apiError(http.StatusNotFound, span.Missing)
+	}
+	key := fmt.Sprintf("killmail-battle-window:%d:%d:%d:%d:%d:%d", span.SystemID, span.RegionID, span.Start.Unix(), span.End.Unix(), span.FirstKill.UnixMicro(), span.LastKill.UnixMicro())
+	window, err := cachedHomepage(ctx, reader, key, 30*time.Second, func(ctx context.Context) (conflictBattleWindow, error) {
+		return loadDetectedBattleWindow(ctx, opts.DB, span)
+	})
+	if err != nil {
+		return nil, 0, err
+	}
+	window.KillmailID = killmailID
+	return &window, 0, nil
 }
 
-func detectConflictKillmailBattle(
-	ctx context.Context,
-	db Database,
-	killmailID int64,
-) (*conflictBattleWindow, int32, error) {
+func findKillmailBattleRange(ctx context.Context, db Database, killmailID int64) (killmailBattleRange, error) {
 	seed, err := queryMap(ctx, db, `
 		SELECT seed.solar_system_id, seed.region_id, seed.killmail_time, saved.battle_id
 		FROM (
@@ -631,74 +649,95 @@ func detectConflictKillmailBattle(
 		killmailID,
 	)
 	if err != nil {
-		return nil, 0, err
+		return killmailBattleRange{}, err
 	}
 	if seed == nil {
-		return nil, 0, apiError(http.StatusNotFound, "Killmail not found")
+		return killmailBattleRange{}, apiError(http.StatusNotFound, "Killmail not found")
 	}
-	systemID := int32(conflictInt(seed, "solar_system_id"))
-	regionID := int32(conflictInt(seed, "region_id"))
+	span := killmailBattleRange{
+		BattleID: int32(conflictInt(seed, "battle_id")),
+		SystemID: int32(conflictInt(seed, "solar_system_id")),
+		RegionID: int32(conflictInt(seed, "region_id")),
+	}
+	if span.BattleID != 0 {
+		return span, nil
+	}
 	seedTime, ok := seed["killmail_time"].(time.Time)
 	if !ok {
-		return nil, 0, fmt.Errorf("killmail %d has an invalid timestamp", killmailID)
-	}
-	if id := conflictInt(seed, "battle_id"); id != 0 {
-		return nil, int32(id), nil
+		return span, fmt.Errorf("killmail %d has an invalid timestamp", killmailID)
 	}
 
-	candidateStart := seedTime.Add(-2 * time.Hour)
-	candidateEnd := seedTime.Add(2 * time.Hour)
-	kills, err := loadConflictBattleKillmails(
-		ctx, db, []int32{systemID}, candidateStart, candidateEnd, false,
-	)
+	// Boundary detection only needs times. The system/time index covers
+	// this scan; fetch the full participant rows only for the selected fight.
+	rows, err := db.Query(ctx, `
+		SELECT killmail_time FROM killmails
+		WHERE solar_system_id = $1 AND killmail_time BETWEEN $2 AND $3
+		ORDER BY killmail_time`, span.SystemID, seedTime.Add(-2*time.Hour), seedTime.Add(2*time.Hour))
 	if err != nil {
-		return nil, 0, err
+		return span, err
+	}
+	kills, err := pgx.CollectRows(rows, func(row pgx.CollectableRow) (k battle.Killmail, err error) {
+		err = row.Scan(&k.KillmailTime)
+		return
+	})
+	if err != nil {
+		return span, err
 	}
 	if len(kills) < conflictOnTheFlyMinimumKills {
-		return nil, 0, apiError(
-			http.StatusNotFound,
-			"Not enough kills in the area to form a battle",
-		)
+		span.Missing = "Not enough kills in the area to form a battle"
+		return span, nil
 	}
-	refined := battle.RefineBoundaries(
-		kills, conflictOnTheFlyMinimumKills, &seedTime,
-	)
+	refined := battle.RefineBoundaries(kills, conflictOnTheFlyMinimumKills, &seedTime)
 	if refined == nil {
-		return nil, 0, apiError(
-			http.StatusNotFound,
-			"Could not detect a battle from this killmail",
-		)
+		span.Missing = "Could not detect a battle from this killmail"
+		return span, nil
 	}
-	kills = conflictKillsWithin(kills, refined.Start, refined.End)
-	if len(kills) == 0 {
-		return nil, 0, apiError(http.StatusNotFound, "Battle is empty")
+	first := sort.Search(len(kills), func(i int) bool { return !kills[i].KillmailTime.Before(refined.Start) })
+	end := sort.Search(len(kills), func(i int) bool { return !kills[i].KillmailTime.Before(refined.End) })
+	if first == end {
+		span.Missing = "Battle is empty"
+		return span, nil
 	}
-	// The retained kills are ordered by time. Use their exact span so attackers
-	// from other fights in the candidate window cannot influence team assignment.
-	attackers, err := loadConflictBattleAttackers(
-		ctx, db, []int32{systemID}, kills[0].KillmailTime, kills[len(kills)-1].KillmailTime,
-	)
-	if err != nil {
-		return nil, 0, err
+	span.Start, span.End = refined.Start, refined.End
+	span.FirstKill, span.LastKill = kills[first].KillmailTime, kills[end-1].KillmailTime
+	return span, nil
+}
+
+func loadDetectedBattleWindow(ctx context.Context, db Database, span killmailBattleRange) (conflictBattleWindow, error) {
+	window := conflictBattleWindow{SystemIDs: []int32{span.SystemID}, SystemID: span.SystemID, RegionID: span.RegionID, Start: span.Start, End: span.End, TeamIndices: []int{0, 1}}
+	g, loadCtx := errgroup.WithContext(ctx)
+	g.Go(func() (err error) {
+		window.Kills, err = loadConflictBattleKillmails(loadCtx, db, window.SystemIDs, span.FirstKill, span.LastKill, false)
+		return
+	})
+	g.Go(func() (err error) {
+		window.Attackers, err = loadConflictBattleAttackers(loadCtx, db, window.SystemIDs, span.FirstKill, span.LastKill)
+		return
+	})
+	if err := g.Wait(); err != nil {
+		return conflictBattleWindow{}, err
 	}
-	assignment := battle.AssignTeams(kills, attackers)
-	if len(assignment.CorpTeam) == 0 {
-		return nil, 0, apiError(
-			http.StatusNotFound,
-			"Could not detect battle sides from this killmail",
-		)
+	window.Assignment = battle.AssignTeams(window.Kills, window.Attackers)
+	if len(window.Assignment.CorpTeam) == 0 {
+		return conflictBattleWindow{}, apiError(http.StatusNotFound, "Could not detect battle sides from this killmail")
 	}
-	window := conflictBattleWindow{
-		KillmailID: killmailID, SystemIDs: []int32{systemID},
-		SystemID: systemID, RegionID: regionID,
-		Start: refined.Start, End: refined.End,
-		Assignment: assignment, TeamIndices: []int{0, 1},
-		Kills: kills, Attackers: attackers,
-	}
-	return &window, 0, nil
+	return window, nil
 }
 
 func loadSavedConflictBattleWindow(
+	ctx context.Context,
+	db Database,
+	id int32,
+) (*conflictBattleWindow, map[string]any, error) {
+	window, row, err := loadSavedConflictBattleBounds(ctx, db, id)
+	if err != nil || window == nil {
+		return window, row, err
+	}
+	window.Assignment, window.TeamIndices, err = loadSavedConflictBattleAssignment(ctx, db, window.BattleID)
+	return window, row, err
+}
+
+func loadSavedConflictBattleBounds(
 	ctx context.Context,
 	db Database,
 	id int32,
@@ -725,10 +764,6 @@ func loadSavedConflictBattleWindow(
 	if !startOK || !endOK {
 		return nil, row, fmt.Errorf("battle %d has invalid timestamps", id)
 	}
-	assignment, indices, err := loadSavedConflictBattleAssignment(ctx, db, id)
-	if err != nil {
-		return nil, row, err
-	}
 	isCustom, _ := row["is_custom"].(bool)
 	return &conflictBattleWindow{
 		BattleID:  id,
@@ -736,7 +771,6 @@ func loadSavedConflictBattleWindow(
 		SystemIDs: []int32{int32(conflictInt(row, "solar_system_id"))},
 		RegionID:  int32(conflictInt(row, "region_id")),
 		Start:     start, End: end, IsCustom: isCustom,
-		Assignment: assignment, TeamIndices: indices,
 	}, row, nil
 }
 
@@ -792,11 +826,14 @@ func loadConflictBattleKillmails(
 	start, end time.Time,
 	applyCustomPrices bool,
 ) ([]battle.Killmail, error) {
-	rows, err := queryMaps(ctx, db, `
-		SELECT killmail_id, killmail_time, solar_system_id, region_id,
+	if db == nil {
+		return nil, fmt.Errorf("API database is not configured")
+	}
+	rows, err := db.Query(ctx, `
+		SELECT killmail_id, killmail_time, solar_system_id, COALESCE(region_id, 0),
 		       COALESCE(total_value, 0)::double precision AS total_value,
-		       victim_corporation_id, victim_alliance_id, victim_faction_id,
-		       victim_ship_type_id
+		       COALESCE(victim_corporation_id, 0), COALESCE(victim_alliance_id, 0),
+		       COALESCE(victim_faction_id, 0), COALESCE(victim_ship_type_id, 0)
 		FROM killmails
 		WHERE solar_system_id = ANY($1::int[])
 		  AND killmail_time >= $2 AND killmail_time <= $3
@@ -806,37 +843,26 @@ func loadConflictBattleKillmails(
 	if err != nil {
 		return nil, err
 	}
-	deltas := map[int32]float64{}
-	if applyCustomPrices {
-		types := make([]int32, 0, len(rows))
-		for _, row := range rows {
-			if id := int32(conflictInt(row, "victim_ship_type_id")); id != 0 {
-				types = append(types, id)
-			}
-		}
-		deltas, err = loadConflictPriceDeltas(ctx, db, types, end)
-		if err != nil {
-			return nil, err
+	kills, err := pgx.CollectRows(rows, func(row pgx.CollectableRow) (k battle.Killmail, err error) {
+		err = row.Scan(&k.KillmailID, &k.KillmailTime, &k.SolarSystemID, &k.RegionID, &k.TotalValue,
+			&k.VictimCorporationID, &k.VictimAllianceID, &k.VictimFactionID, &k.VictimShipTypeID)
+		return
+	})
+	if err != nil || !applyCustomPrices {
+		return kills, err
+	}
+	types := make([]int32, 0, len(kills))
+	for _, k := range kills {
+		if k.VictimShipTypeID != 0 {
+			types = append(types, k.VictimShipTypeID)
 		}
 	}
-	kills := make([]battle.Killmail, 0, len(rows))
-	for _, row := range rows {
-		at, ok := row["killmail_time"].(time.Time)
-		if !ok {
-			continue
-		}
-		shipTypeID := int32(conflictInt(row, "victim_ship_type_id"))
-		kills = append(kills, battle.Killmail{
-			KillmailID:          conflictInt(row, "killmail_id"),
-			KillmailTime:        at,
-			SolarSystemID:       int32(conflictInt(row, "solar_system_id")),
-			RegionID:            int32(conflictInt(row, "region_id")),
-			TotalValue:          conflictFloat(row, "total_value") + deltas[shipTypeID],
-			VictimCorporationID: int32(conflictInt(row, "victim_corporation_id")),
-			VictimAllianceID:    int32(conflictInt(row, "victim_alliance_id")),
-			VictimFactionID:     int32(conflictInt(row, "victim_faction_id")),
-			VictimShipTypeID:    shipTypeID,
-		})
+	deltas, err := loadConflictPriceDeltas(ctx, db, types, end)
+	if err != nil {
+		return nil, err
+	}
+	for i := range kills {
+		kills[i].TotalValue += deltas[kills[i].VictimShipTypeID]
 	}
 	return kills, nil
 }
@@ -851,16 +877,19 @@ func loadConflictBattleAttackers(
 	// flattening: with skewed battle sizes PostgreSQL can otherwise BitmapAnd
 	// the entire time window once per killmail (7,034 repeated scans at Atioth).
 	// The primary-key prefix retrieves just this killmail's attackers first.
-	rows, err := queryMaps(ctx, db, `
+	if db == nil {
+		return nil, fmt.Errorf("API database is not configured")
+	}
+	rows, err := db.Query(ctx, `
 		WITH battle_kills AS MATERIALIZED (
 			SELECT killmail_id
 			FROM killmails
 			WHERE solar_system_id = ANY($1::int[])
 			  AND killmail_time >= $2 AND killmail_time <= $3
 		)
-		SELECT attacker.killmail_id, attacker.character_id,
-		       attacker.corporation_id, attacker.alliance_id,
-		       attacker.faction_id, COALESCE(attacker.damage_done, 0)::bigint
+		SELECT attacker.killmail_id, COALESCE(attacker.character_id, 0),
+		       COALESCE(attacker.corporation_id, 0), COALESCE(attacker.alliance_id, 0),
+		       COALESCE(attacker.faction_id, 0), COALESCE(attacker.damage_done, 0)::bigint
 		           AS damage_done,
 		       COALESCE(attacker.final_blow, false) AS final_blow
         FROM battle_kills kill
@@ -879,32 +908,12 @@ func loadConflictBattleAttackers(
 		return nil, err
 	}
 	out := make(map[int64][]battle.Attacker)
-	for _, row := range rows {
-		id := conflictInt(row, "killmail_id")
-		out[id] = append(out[id], battle.Attacker{
-			KillmailID:    id,
-			CharacterID:   int32(conflictInt(row, "character_id")),
-			CorporationID: int32(conflictInt(row, "corporation_id")),
-			AllianceID:    int32(conflictInt(row, "alliance_id")),
-			FactionID:     int32(conflictInt(row, "faction_id")),
-			DamageDone:    conflictInt(row, "damage_done"),
-			FinalBlow:     boolValueOrFalse(row["final_blow"]),
-		})
-	}
-	return out, nil
-}
-
-func conflictKillsWithin(
-	kills []battle.Killmail,
-	start, end time.Time,
-) []battle.Killmail {
-	out := make([]battle.Killmail, 0, len(kills))
-	for _, kill := range kills {
-		if !kill.KillmailTime.Before(start) && kill.KillmailTime.Before(end) {
-			out = append(out, kill)
-		}
-	}
-	return out
+	var a battle.Attacker
+	_, err = pgx.ForEachRow(rows, []any{&a.KillmailID, &a.CharacterID, &a.CorporationID, &a.AllianceID, &a.FactionID, &a.DamageDone, &a.FinalBlow}, func() error {
+		out[a.KillmailID] = append(out[a.KillmailID], a)
+		return nil
+	})
+	return out, err
 }
 
 func buildBattleDetail(

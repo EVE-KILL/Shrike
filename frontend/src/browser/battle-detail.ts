@@ -1,6 +1,3 @@
-import './comment-thread'
-import './battle-composition'
-import './battle-replay'
 import {RequestComponent} from './controllers/request-component'
 import {registerController} from './controllers/application'
 import {eventElement} from './shared/dom'
@@ -11,6 +8,13 @@ import type {BattleSide} from '../utils/battleExplorer'
 const tabs=['summary','kills','timeline','composition','intel','replay','comments'] as const
 type BattleTab=typeof tabs[number]
 function tabAt(url:URL):BattleTab|undefined{const value=url.pathname.split('/')[3]||'summary';return tabs.find(tab=>tab===value)}
+function loadTabController(tab:string|undefined){
+ switch(tab){
+ case 'replay':return import('./battle-replay')
+ case 'composition':return import('./battle-composition')
+ case 'comments':return import('./comment-thread')
+ }
+}
 export class BattleDetailController extends RequestComponent {
  private tabRequest:AbortController|undefined
  private killRequest:AbortController|undefined
@@ -21,7 +25,12 @@ export class BattleDetailController extends RequestComponent {
  private interrupted=false
  private get content(){return this.q<HTMLElement>('[data-battle-content]')}
  private get id(){return this.element.dataset.battleId??''}
- connect(){try{const raw:unknown=JSON.parse(this.q('#battle-header-data').textContent??'null');this.sides=readBattleSides(isRecord(raw)?raw.team_entities:[])}catch{/* Rows remain usable without optional team accents. */}this.initializeTab()}
+ connect(){try{const raw:unknown=JSON.parse(this.q('#battle-header-data').textContent??'null');this.sides=readBattleSides(isRecord(raw)?raw.team_entities:[])}catch{/* Rows remain usable without optional team accents. */}this.initializeTab()
+  const tab=this.element.dataset.battleTab
+  void loadTabController(tab)?.catch(error=>{
+   if(this.element.isConnected&&this.element.dataset.battleTab===tab&&!this.tabRequest)this.notice(this.content,error,'tab')
+  })
+ }
  private tintRows(){for(const row of this.content.querySelectorAll<HTMLElement>('.kill-row')){const corporation=Number(row.dataset.victimCorporationId),alliance=Number(row.dataset.victimAllianceId),side=this.sides.findIndex(side=>side.corps.includes(corporation)||side.alliances.includes(alliance));if(side<0)continue;const color=side===0?'var(--color-error)':'var(--color-brand-primary)';row.style.borderLeft=`2px solid color-mix(in srgb,${color} 40%,transparent)`;row.style.backgroundColor=`color-mix(in srgb,${color} 3%,transparent)`}}
  private initializeTab(){
   this.tintRows();const metric=this.content.querySelector<HTMLSelectElement>('[data-battle-measure]');if(metric){metric.value=this.measure;this.measureBars()}
@@ -37,7 +46,11 @@ export class BattleDetailController extends RequestComponent {
   this.tabRequest?.abort();this.cancelKill();const request=new AbortController();this.tabRequest=request;const content=this.content,sameTab=tab===this.element.dataset.battleTab,focused=document.activeElement,focusName=sameTab&&(focused instanceof HTMLSelectElement||focused instanceof HTMLInputElement)&&focused.closest('[data-battle-filters]')?focused.name:undefined
   if(!sameTab)this.measure='count';content.querySelector('[data-battle-request-error="tab"]')?.remove();content.classList.add('loading');content.setAttribute('aria-busy','true');if(push)history.pushState(null,'',url)
   try{
-   const text=await this.text(`/_fragments/battle/${encodeURIComponent(this.id)}/${tab}${url.search}`,'Unable to load battle section.',{signal:request.signal}),next=new DOMParser().parseFromString(text,'text/html').querySelector<HTMLElement>('[data-battle-fragment]');if(!next)throw new Error('Battle section is unavailable.');if(this.tabRequest!==request)return
+   const fragmentURL=new URL(`/_fragments/battle/${encodeURIComponent(this.id)}/${tab}${url.search}`,url)
+   if(tab==='replay'||tab==='composition')fragmentURL.searchParams.set('wire','2')
+   const [text]=await Promise.all([this.text(fragmentURL.pathname+fragmentURL.search,'Unable to load battle section.',{signal:request.signal}),loadTabController(tab)])
+   if(this.tabRequest!==request)return
+   const next=new DOMParser().parseFromString(text,'text/html').querySelector<HTMLElement>('[data-battle-fragment]');if(!next)throw new Error('Battle section is unavailable.')
    content.replaceChildren(document.importNode(next,true));this.element.dataset.battleTab=tab;const label=this.element.querySelector<HTMLElement>(`[data-battle-tab-link="${tab}"]`)?.textContent?.trim()??tab;document.title=`${this.element.dataset.battleTitle}${tab==='summary'?'':` (${label})`} - EVE-KILL.com`
    for(const link of this.all<HTMLAnchorElement>('[data-battle-tab-link]')){const active=link.dataset.battleTabLink===tab;for(const name of ['text-white','border-white'])link.classList.toggle(name,active);for(const name of ['text-gray-500','border-transparent'])link.classList.toggle(name,!active);link.setAttribute('aria-current',active?'page':'false');const target=new URL(link.href);target.search=url.search;link.href=target.href}
    this.initializeTab();if(focusName)this.content.querySelector<HTMLElement>(`[data-battle-filters] [name="${CSS.escape(focusName)}"]`)?.focus({preventScroll:true})

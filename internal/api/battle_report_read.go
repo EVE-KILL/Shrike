@@ -25,6 +25,14 @@ const (
 	battleReportEvents  battleReportLossData = "loss_events"
 )
 
+// BattleReportDetail returns the published detail document for tabs that do
+// not display the loss summary. A nil document means preparation is pending
+// or the battle does not exist.
+func (r *HomepageReader) BattleReportDetail(ctx context.Context, id int64) (json.RawMessage, error) {
+	report, err := loadPreparedBattleReport(ctx, r.db, id, battleReportDetail)
+	return report.Detail, err
+}
+
 func (r *HomepageReader) BattleReport(ctx context.Context, id int64) (PreparedBattleReport, error) {
 	return loadPreparedBattleReport(ctx, r.db, id, battleReportSummary)
 }
@@ -80,7 +88,7 @@ func (r *HomepageReader) BattleLosses(ctx context.Context, id, killmailID int64)
 		id = killmailID
 	}
 	opts := Options{DB: r.db, responseCache: r.cache, Commit: r.commit}
-	window, err := resolveConflictBattleID(ctx, opts, id, killmailID != 0)
+	window, err := resolveConflictBattleID(ctx, opts, id, killmailID != 0, loadSavedConflictBattleBounds)
 	if err != nil {
 		return nil, err
 	}

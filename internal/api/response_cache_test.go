@@ -113,7 +113,7 @@ func TestBattleInvalidationCoversAllCacheNamespaces(t *testing.T) {
 	writer := newResponseCache(shared, 4096)
 	reader := newResponseCache(shared, 4096)
 	ctx := context.Background()
-	keys := []string{"shrike:web-api:build:battle:123", "shrike:api:build:/battles/123", "web:shrike:api:build:/battles"}
+	keys := []string{"shrike:homepage:v1:build:killmail-battle-range:456", "shrike:web-api:build:battle:123", "shrike:api:build:/battles/123", "web:shrike:api:build:/battles"}
 	for _, key := range keys {
 		writer.Store(ctx, key, cachedResponse{Body: []byte("old")}, time.Minute)
 		if _, ok := reader.Load(ctx, key); !ok {

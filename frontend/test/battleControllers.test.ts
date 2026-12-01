@@ -54,7 +54,7 @@ test('composition keeps server image nodes until controls change; search, reset 
 })
 test('composition sorts both directions, filters losses, renders names as text and expands in batches',async()=>{
  const rows=Array.from({length:501},(_,i)=>({rank:i,character_id:i+1,character_name:i===500?'<script>not markup</script>':'Pilot '+i,corporation_name:'Corp',ship_name:'Rifter',ship_type_id:587,ship_group_id:25,deaths:i%2,isk_lost:i,damage_done:i,damage_taken:i}));const root=await mount('composition','battle-composition',root=>mutateData(root,'#battle-composition-data',raw=>{raw.teams=[{individuals:rows}]}))
- input(root,'[data-battle-composition-search]','');expect(q(root,'[data-battle-composition-individuals]').children).toHaveLength(500);q<HTMLButtonElement>(root,'[data-battle-composition-more]').click();expect(q(root,'[data-battle-composition-individuals]').children).toHaveLength(501);expect(q(root,'[data-battle-pilot-link]').textContent).toBe('<script>not markup</script>');expect(root.querySelector('[data-battle-composition-individuals] script')).toBeNull()
+ input(root,'[data-battle-composition-search]','');expect(q(root,'[data-battle-composition-individuals]').children).toHaveLength(500);const retained=q(root,'[data-battle-composition-individuals] img');q<HTMLButtonElement>(root,'[data-battle-composition-more]').click();expect(q(root,'[data-battle-composition-individuals] img')).toBe(retained);expect(q(root,'[data-battle-composition-individuals]').children).toHaveLength(501);expect(q(root,'[data-battle-pilot-link]').textContent).toBe('<script>not markup</script>');expect(root.querySelector('[data-battle-composition-individuals] script')).toBeNull()
  const sort=q<HTMLButtonElement>(root,'[data-battle-sort-view="individuals"][data-battle-composition-sort="isk_lost"]');sort.click();sort.click();expect(q(root,'[data-battle-pilot-link]').textContent).toBe('Pilot 0');const loss=q<HTMLInputElement>(root,'[data-battle-composition-loss]');loss.checked=true;loss.dispatchEvent(new Event('change',{bubbles:true}));expect(q(root,'[data-battle-composition-count]').textContent).toBe('250 pilots')
 })
 test('composition and replay icons switch correctly from individually cached SVG files',async()=>{
@@ -139,4 +139,105 @@ test('generator does not apply an error body completed after the page is detache
 
 test('detail retains the cursor for returning to the initial later page',async()=>{
  history.replaceState(null,'','/battle/1172169/kills?page=2&limit=100&after=100');const root=await mount('kills','battle-detail',root=>{const list=q<HTMLElement>(root,'#kill-list');list.dataset.page='2';list.dataset.limit='100';list.dataset.nextCursor='200';const button=document.createElement('button');button.dataset.killPage='3';q(root,'[data-battle-killfeed]').append(button)}),pending=pendingReads();q<HTMLButtonElement>(root,'[data-kill-page="3"]').click();expect(pending[0].path).toContain('after=200');pending[0].complete(new Response(kills(300,'300').replace('data-kill-page="3"','data-kill-page="2"')));await vi.waitFor(()=>expect(root.querySelector('[data-fixture-row="300"]')).not.toBeNull());q<HTMLButtonElement>(root,'[data-kill-page="2"]').click();expect(pending[1].path).toContain('page=2&limit=100&after=100');hide()
+})
+
+test('battle map scope switches reuse matching markers after a successful response',async()=>{
+ const {root,pending}=await map()
+ pending.find(read=>read.path.includes('/map/scope'))!.complete(geo())
+ pending.find(read=>read.path.includes('/conflicts/'))!.complete(Response.json({systems:[{solar_system_id:1,battle_count:7}]}))
+ await settle();await settle()
+ input(root,'[data-battles-map-scope]','wormhole','change')
+ pending.find(read=>read.path.includes('type=wormhole'))!.complete(geo())
+ await settle();await settle()
+ expect(pending.filter(read=>read.path.includes('/conflicts/'))).toHaveLength(1)
+ expect(q(root,'[data-battles-map-status]').textContent).toContain('7 matching battles')
+})
+
+test('replay fragments request the compact format without adding it to the public URL',async()=>{
+ const root=await mount('detail','battle-detail'),pending=pendingReads()
+ q<HTMLAnchorElement>(root,'[data-battle-tab-link="replay"]').click()
+ const url=new URL(pending[0].path,location.origin)
+ expect(url.pathname).toBe('/_fragments/battle/1172169/replay')
+ expect(url.searchParams.get('wire')).toBe('2')
+ expect(location.search).not.toContain('wire')
+ pending[0].complete(new Response(fragment('Replay')))
+ await settle()
+ expect(q(root,'[data-battle-content]').textContent).toContain('Replay')
+})
+
+test('composition initializes server counts without reading the full dataset',async()=>{
+ const root=await mount('composition','battle-composition',section=>{
+  for(const panel of section.querySelectorAll<HTMLElement>('[data-battle-composition-team]'))panel.dataset.battleInitialPilotCount='1200'
+  q(section,'#battle-composition-data').textContent='intentionally unread at connection'
+ })
+ expect(q(root,'[data-battle-composition-more]').hidden).toBe(false)
+ expect(q(root,'[data-battle-composition-more]').textContent).toBe('Show more (700 remaining)')
+})
+
+async function externalComposition(endpoint='/api/battle/42/composition'){
+ let payload:Record<string,unknown>={}
+ const pending=pendingReads()
+ const root=await mount('composition','battle-composition',section=>{
+  const script=q(section,'#battle-composition-data')
+  payload=JSON.parse(script.textContent!)
+  script.remove()
+  section.dataset.battleCompositionUrl=endpoint
+  section.dataset.action+=' pagehide@window->battle-composition#hide pageshow@window->battle-composition#show'
+  for(const panel of section.querySelectorAll<HTMLElement>('[data-battle-composition-team]'))panel.dataset.battleInitialPilotCount='1200'
+  section.insertAdjacentHTML('beforeend','<div hidden data-battle-composition-feedback><span role="status" data-battle-composition-status></span><button hidden data-battle-composition-retry>Retry</button></div>')
+ })
+ return {root,payload,pending}
+}
+
+test('large composition keeps SSR rows and folds pending controls into one same-origin read',async()=>{
+ const {root,pending,payload}=await externalComposition()
+ const initial=q(root,'[data-battle-composition-individuals] img')
+ expect(pending).toHaveLength(0)
+ input(root,'[data-battle-composition-search]','No such pilot')
+ q<HTMLButtonElement>(root,'[data-battle-composition-view="by_ship"]').click()
+ expect(pending).toHaveLength(1)
+ expect(pending[0]).toMatchObject({path:'/api/battle/42/composition',options:{mode:'same-origin',credentials:'same-origin',redirect:'error'}})
+ expect(q(root,'[data-battle-composition-status]').textContent).toContain('Loading')
+ expect(q(root,'[data-battle-composition-individuals] img')).toBe(initial)
+ pending[0].complete(Response.json(payload))
+ await vi.waitFor(()=>expect(q(root,'[data-battle-composition-count]').textContent).toBe('0 ship types'))
+ q<HTMLButtonElement>(root,'[data-battle-composition-reset]').click()
+ expect(q(root,'[data-battle-aggregate-table]').hidden).toBe(false)
+ expect(q(root,'[data-battle-composition-aggregates]').childElementCount).toBeGreaterThan(0)
+ expect(pending).toHaveLength(1)
+})
+
+test('failed external composition leaves existing rows and retries the current filter',async()=>{
+ const {root,pending,payload}=await externalComposition()
+ input(root,'[data-battle-composition-search]','No such pilot')
+ const image=q(root,'[data-battle-composition-individuals] img')
+ pending[0].complete(new Response('Failed',{status:503}))
+ const retry=q<HTMLButtonElement>(root,'[data-battle-composition-retry]')
+ await vi.waitFor(()=>expect(retry.hidden).toBe(false))
+ expect(q(root,'[role="status"]').textContent).toContain('Could not load')
+ expect(q(root,'[data-battle-composition-individuals] img')).toBe(image)
+ retry.click();pending[1].complete(Response.json({teams:[]}))
+ await vi.waitFor(()=>expect(retry.hidden).toBe(false))
+ retry.click();pending[2].complete(Response.json(payload))
+ await vi.waitFor(()=>expect(q(root,'[data-battle-composition-count]').textContent).toBe('0 pilots'))
+ expect(q<HTMLInputElement>(root,'[data-battle-composition-search]').value).toBe('No such pilot')
+})
+
+test('composition aborts on page hide, resumes the last intent, and ignores detached responses',async()=>{
+ const {root,pending,payload}=await externalComposition()
+ input(root,'[data-battle-composition-search]','No such pilot')
+ hide();expect(pending[0].signal.aborted).toBe(true)
+ show();expect(pending).toHaveLength(2)
+ pending[0].complete(Response.json(payload));await settle()
+ const status=q(root,'[data-battle-composition-status]');expect(status.textContent).toContain('Loading')
+ const counter=q(root,'[data-battle-composition-count]'),original=counter.textContent
+ root.remove();await settle();expect(pending[1].signal.aborted).toBe(true)
+ pending[1].complete(Response.json(payload));await settle();expect(counter.textContent).toBe(original)
+})
+
+test('composition refuses an external renderer URL before issuing a request',async()=>{
+ const {root,pending}=await externalComposition('https://elsewhere.invalid/api/battle/42/composition')
+ input(root,'[data-battle-composition-search]','a')
+ await vi.waitFor(()=>expect(q(root,'[data-battle-composition-retry]').hidden).toBe(false))
+ expect(pending).toHaveLength(0)
 })

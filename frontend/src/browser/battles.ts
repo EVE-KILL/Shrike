@@ -23,6 +23,7 @@ function createBattles(root:HTMLElement,io:BattlesController) {
   let mapRenderer:GoMapController|null = null;
   let mapRegion:number|null = null;
   let mapScope:Scope = 'new-eden';
+  const markerCache=new WeakMap<HTMLElement,{path:string;systems:BattleMapSystem[]}>();
   const geographyCache = new Map<Scope,MapScopeData>();
   const allowedEntities = new Set(['alliance', 'corporation', 'system', 'region']);
 
@@ -163,7 +164,7 @@ function createBattles(root:HTMLElement,io:BattlesController) {
     } finally { if (searchController === request) { searchLoading.hidden = true; searchController = null; } }
   };
 
-  const loadMap = async () => {
+  const loadMap = async (retry=false) => {
     const panel = root.querySelector<HTMLElement>('[data-battles-map-panel]');
     if (!panel) return;
     mapController?.abort(); mapRenderer?.destroy(); mapRenderer = null;updateRegion=undefined;
@@ -191,10 +192,13 @@ function createBattles(root:HTMLElement,io:BattlesController) {
       if (params.has('eType') && params.has('eId')) apiQuery.set(`${params.get('eType')}Id`, params.get('eId')??'');
       // Markers can fail or load slowly without delaying usable geography.
       let matches:BattleMapSystem[] = [];
-      void io.matches(`/api/conflicts/battles?${apiQuery}`,request.signal)
-        .then(data => {
+      const path=`/api/conflicts/battles?${apiQuery}`;
+      const cachedMarkers=markerCache.get(panel);
+      const markers=!retry&&cachedMarkers?.path===path?Promise.resolve({systems:cachedMarkers.systems}):io.matches(path,request.signal);
+      void markers.then(data => {
           if (!current()) return;
           matches = data.systems || [];
+          markerCache.set(panel,{path,systems:matches});
           const matched = matches.reduce((sum, system) => sum + Number(system.battle_count || 0), 0);
           status.textContent = `${count.format(matched)} matching battles across all space · ${count.format(matches.length)} systems`;
           empty.hidden = matched !== 0;
@@ -242,7 +246,7 @@ function createBattles(root:HTMLElement,io:BattlesController) {
     if (button.matches('[data-battles-page]')) { apply({ page: Number(button.dataset.battlesPage) > 1 ? button.dataset.battlesPage : null }, false); root.scrollIntoView({ behavior: 'smooth', block: 'start' }); return; }
     if (button.matches('[data-battles-clear]')) { clear(button.dataset.battlesClear); return; }
     if(button.matches('[data-battles-map-back]')){mapRegion=null;updateRegion?.();return;}
-    if (button.matches('[data-battles-map-retry]')) { void loadMap(); return; }
+    if (button.matches('[data-battles-map-retry]')) { void loadMap(true); return; }
     if (button.matches('[data-battles-retry]')) { load(); return; }
     if (button.matches('[data-entity-type]')) { selectEntity(button.dataset.entityType, Number(button.dataset.entityId)); }
   }

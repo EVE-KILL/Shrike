@@ -360,10 +360,13 @@ func New(options Options) http.Handler {
 	if options.ConflictsAPI != nil {
 		mux.Handle("GET /battles", s.pageHandler(s.battlesPage))
 		mux.HandleFunc("GET /_fragments/battles", s.battlesFragment)
-		mux.HandleFunc("GET /battle/{id}", s.battlePage)
-		mux.HandleFunc("GET /battle/{id}/{tab}", s.battlePage)
-		mux.HandleFunc("GET /_fragments/battle/{id}/killfeed", s.battleKillfeedFragment)
-		mux.HandleFunc("GET /_fragments/battle/{id}/{tab}", s.battleTabFragment)
+		// Isolate heavy battle renders from the rest of the site during a scrape.
+		// Pages and their HTMX fragments draw from the same per-process budget.
+		renders := newBattleRenderBudget(8, 2)
+		mux.HandleFunc("GET /battle/{id}", renders.wrap(s.battlePage))
+		mux.HandleFunc("GET /battle/{id}/{tab}", renders.wrap(s.battlePage))
+		mux.HandleFunc("GET /_fragments/battle/{id}/killfeed", renders.wrap(s.battleKillfeedFragment))
+		mux.HandleFunc("GET /_fragments/battle/{id}/{tab}", renders.wrap(s.battleTabFragment))
 		mux.Handle("GET /map/region/{id}", s.pageHandler(s.mapRegionPage))
 	}
 	if options.BattleGenerator != nil {

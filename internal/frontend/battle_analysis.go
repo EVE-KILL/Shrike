@@ -1,7 +1,9 @@
 package frontend
 
 import (
+	"cmp"
 	"fmt"
+	"slices"
 	"sort"
 	"strconv"
 
@@ -96,27 +98,52 @@ func battleCompositionGroups(data battleCompositionData) []battleShipGroup {
 	sort.Slice(result, func(i, j int) bool { return result[i].Name < result[j].Name })
 	return result
 }
-func battleCompositionInitialRows(t battleCompositionTeam, group *int64) []battlePilot {
+
+type battleCompositionWindow struct {
+	Total int
+	Rows  []int
+}
+
+func battleCompositionInitialRows(t battleCompositionTeam, group *int64) battleCompositionWindow {
+	const limit = 500 // The complete roster remains available to the browser.
+	rows := battleCompositionWindow{Rows: make([]int, 0, min(len(t.Individuals), 2*limit))}
 	names := collate.New(language.English)
-	rows := []battlePilot{}
-	for _, p := range t.Individuals {
-		if group == nil || *group == 0 || *group == p.GroupID {
-			rows = append(rows, p)
-		}
-	}
-	sort.SliceStable(rows, func(i, j int) bool {
-		a, b := rows[i], rows[j]
+	compare := func(i, j int) int {
+		a, b := &t.Individuals[i], &t.Individuals[j]
 		if a.Rank != b.Rank {
-			return a.Rank > b.Rank
+			return cmp.Compare(b.Rank, a.Rank)
 		}
 		if a.Lost != b.Lost {
-			return a.Lost > b.Lost
+			return cmp.Compare(b.Lost, a.Lost)
 		}
 		if a.Damage != b.Damage {
-			return a.Damage > b.Damage
+			return cmp.Compare(b.Damage, a.Damage)
 		}
-		return names.CompareString(a.CharacterName, b.CharacterName) < 0
-	})
+		if a.CharacterName != b.CharacterName {
+			if order := names.CompareString(a.CharacterName, b.CharacterName); order != 0 {
+				return order
+			}
+		}
+		return cmp.Compare(i, j) // Preserve source order when sort keys tie.
+	}
+	cutoff := -1
+	for i := range t.Individuals {
+		if group != nil && *group != 0 && *group != t.Individuals[i].GroupID {
+			continue
+		}
+		rows.Total++
+		if cutoff >= 0 && compare(i, cutoff) >= 0 {
+			continue
+		}
+		rows.Rows = append(rows.Rows, i)
+		if len(rows.Rows) == 2*limit {
+			slices.SortFunc(rows.Rows, compare)
+			rows.Rows = rows.Rows[:limit]
+			cutoff = rows.Rows[limit-1]
+		}
+	}
+	slices.SortFunc(rows.Rows, compare)
+	rows.Rows = rows.Rows[:min(limit, len(rows.Rows))]
 	return rows
 }
 func battlePilotLogo(p battlePilot) string {

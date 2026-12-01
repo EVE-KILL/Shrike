@@ -1,3 +1,5 @@
+import {readReplaySource} from '../src/browser/shared/battle-model'
+import {buildReplayTimeline,countThrough} from '../src/browser/shared/replay-timeline'
 import { expect, test } from 'vitest'
 import { hasReplayPosition, replayPoint, replayBounds, replaySide, replayLossTotals, bigKillClass, AU, type ReplayKill } from '../src/utils/map/replay'
 import { battleRegionTotals } from '../src/utils/map/battles'
@@ -53,4 +55,32 @@ test('big kills are classified by ship group, never by value or ship name', () =
     expect(bigKillClass({ ...kill, ship_group_id: 659 })).toBe('Supercarrier')
     expect(bigKillClass({ ...kill, ship_group_id: 547, total_value: 1e12 })).toBeNull()
     expect(bigKillClass({ ...kill, ship_name: 'Titan', ship_group_id: null })).toBeNull()
+})
+
+test('compact replay payload preserves legacy values, including zero and missing coordinates',()=>{
+ const raw={start:1,end:100,landmarks:[],team_entities:[]}
+ const verbose={...kill,position_x:0,position_z:null,victim_character_name:'Pilot',ship_group_id:30,ship_group_name:'Titan'}
+ const compact={i:kill.killmail_id,t:kill.killmail_time,s:kill.solar_system_id,n:kill.solar_system_name,x:0,y:kill.position_y,
+  p:'Pilot',c:kill.victim_corporation_id,a:null,h:kill.ship_name,v:kill.ship_type_id,g:30,b:'Titan',l:kill.total_value}
+ expect(readReplaySource({...raw,format:2,kills:[compact]})).toEqual(readReplaySource({...raw,kills:[verbose]}))
+ expect(readReplaySource({...raw,format:2,kills:[{...compact,t:'invalid'},{...compact,i:0}]}).kills).toHaveLength(0)
+})
+
+test('replay index preserves side precedence, tied timestamps, partial positions and backwards seeks',()=>{
+ const t=Date.parse(kill.killmail_time)
+ const sides=[{corps:[1],alliances:[3]},{corps:[2,1],alliances:[4]}]
+ const events=[{...kill,killmail_id:1,victim_corporation_id:2,victim_alliance_id:3},
+  {...kill,killmail_id:2,victim_corporation_id:1,ship_group_id:30},
+  {...kill,killmail_id:3,killmail_time:new Date(t+10000).toISOString(),victim_corporation_id:null,position_x:null},
+  {...kill,killmail_id:4,killmail_time:new Date(t+5000).toISOString(),victim_corporation_id:null,victim_alliance_id:4}]
+ const index=buildReplayTimeline(events,sides)
+ for(const time of [t-1,t,t+10000,t+5000,t-1]){
+  const expected=replayLossTotals(events,sides,time)
+  const totals=index.bySide.map(side=>{const losses=countThrough(side,time);return {losses,isk:side[losses-1]?.sideIsk??0}})
+  expect(totals).toEqual([expected.unassigned,...expected.teams])
+  const end=countThrough(index.events,time)
+  expect(index.events[end-1]?.totalIsk??0).toBe(totals.reduce((sum,side)=>sum+side.isk,0))
+ }
+ expect(index.events.map(e=>e.kill.killmail_id)).toEqual([1,2,4,3])
+ expect(index.big.map(e=>e.kill.killmail_id)).toEqual([2])
 })

@@ -54,9 +54,11 @@ battle ID. River workers prepare the snapshots and publish each completed
 report in a single statement. Replay landmarks are cached by solar system.
 Reports without a prepared version use the existing reader during the backfill.
 
-When a visitor opens a battle from a killmail, the summary and tabs share the
-same short-lived lookup by killmail ID. The lookup checks for a saved battle
-first. On-demand detection loads attackers only for the selected fight.
+When a visitor opens a battle from a killmail, the seed lookup caches the
+saved battle ID or the exact detected time range. Killmails that resolve to
+the same fight share the participant data. Boundary detection reads times
+from the system/time index before loading the selected fight. A manual battle
+save invalidates seed lookups so a newly saved report can take precedence.
 
 The detector retains the existing ID when it updates a fight. When two fights
 merge, the retired ID resolves to the surviving battle. Recent killmail inserts
@@ -66,10 +68,20 @@ data is ready.
 
 Apply migrations 31 and 32 before deploying code that reads prepared reports.
 Battle changes enqueue report jobs in the same Postgres transaction. Archive
-batches use lower queue priority so live updates can run ahead of them. Keep the
-Cloudflare challenge during the initial backfill and check cache hits and origin
-work before narrowing it. Anonymous, unfiltered battle pages on the apex opt in
-through the normal HTML cache policy.
+batches use lower queue priority so live updates can run ahead of them.
+
+All seven prepared tabs support shared HTML caching for successful, anonymous,
+query-free visits on the canonical host. Recent and custom reports use a
+one-minute TTL. For archived reports, comments use one minute, intel uses five
+minutes, and the other tabs use fifteen minutes. Private fragments reuse the
+same underlying battle data. Large composition views serve the initial pilot
+rows in HTML and fetch the cached roster on interaction.
+
+Each serve process admits up to eight battle page or fragment renders at once.
+At most two of those can perform on-demand detection from killmails. Excess
+requests receive an uncached 503 with a short `Retry-After`, leaving capacity
+for saved reports and other routes. Edge policy and its rollback are recorded
+in the production infrastructure repository.
 
 ## Defaults
 

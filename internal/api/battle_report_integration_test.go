@@ -71,6 +71,13 @@ func TestPreparedBattleReportKeepsCanonicalIDAndRefreshesAtomically(t *testing.T
 		}
 		return list.Kills
 	}
+	unfiltered := filteredKills(firstID, nil)
+	if len(unfiltered) != 2 || unfiltered[0].KillmailID != 2000000002 || unfiltered[1].KillmailID != 2000000001 {
+		t.Fatalf("unfiltered killfeed lost system membership or time ordering: %+v", unfiltered)
+	}
+	if next := filteredKills(firstID, url.Values{"after": {"2000000002"}}); len(next) != 1 || next[0].KillmailID != 2000000001 {
+		t.Fatalf("wrong killfeed cursor page: %+v", next)
+	}
 	query := url.Values{
 		"side": {"1"}, "group": {"25"}, "minIsk": {"150000000"},
 		"from": {strconv.FormatInt(start.Add(10*time.Minute).UnixMilli(), 10)},
@@ -81,10 +88,13 @@ func TestPreparedBattleReportKeepsCanonicalIDAndRefreshesAtomically(t *testing.T
 		t.Fatalf("live filtered losses = %+v", live)
 	}
 
+	reader := newCachedHomepageReader(pool, nil, nil, "")
+	if raw, err := reader.BattleReportDetail(ctx, firstID); err != nil || raw != nil {
+		t.Fatalf("unpublished detail: %q, err %v", raw, err)
+	}
 	if count, err := PrepareBattleReports(ctx, pool, firstID, laterID); err != nil || count != 2 {
 		t.Fatalf("prepared %d reports: %v", count, err)
 	}
-	reader := newCachedHomepageReader(pool, nil, nil, "")
 	original, err := reader.BattleReport(ctx, firstID)
 	if err != nil || original.Losses.LossCount != 2 || len(original.Losses.Filtered) != 0 {
 		t.Fatalf("prepared summary = %+v, err = %v", original.Losses, err)
@@ -139,6 +149,9 @@ func TestPreparedBattleReportKeepsCanonicalIDAndRefreshesAtomically(t *testing.T
 	stale, err := reader.BattleReport(ctx, laterID)
 	if err != nil || stale.Losses.LossCount != 2 {
 		t.Fatalf("merged link could not read the existing snapshot: %+v, %v", stale.Losses, err)
+	}
+	if raw, err := reader.BattleReportDetail(ctx, laterID); err != nil || string(raw) != string(stale.Detail) {
+		t.Fatalf("detail-only alias missed the published snapshot, err %v", err)
 	}
 	if _, err := pool.Exec(ctx, `INSERT INTO killmails (killmail_id, killmail_hash, killmail_time,
 		solar_system_id, region_id, victim_corporation_id, victim_alliance_id,
@@ -195,12 +208,28 @@ func TestKillmailBattleSharesLookupAcrossTabsAndResolvesSavedReport(t *testing.T
 	// same killmail for a tab without rerunning detection.
 	other := Options{responseCache: newResponseCache(shared, 1<<20)}
 	defer other.responseCache.Close()
-	window, err := resolveConflictBattleWindow(ctx, other, req, true)
+	window, err := resolveConflictBattleWindow(ctx, other, req, true, loadSavedConflictBattleWindow)
 	if err != nil || window == nil {
 		t.Fatalf("load killmail battle from the shared cache: %v", err)
 	}
 	if len(window.Kills) != 2 || len(window.Attackers) != 2 || len(window.Attackers[killID]) != 3 {
 		t.Fatalf("killmail battle included attackers outside the refined fight: %+v", window.Attackers)
+	}
+	// Another kill inside the fight needs its own seed lookup, but should
+	// reuse the same participant data without changing the first result.
+	shared.mu.Lock()
+	before := shared.stores
+	shared.mu.Unlock()
+	const secondKill int64 = 2000000002
+	second, redirectID, err := readKillmailBattle(ctx, opts, secondKill)
+	if err != nil || redirectID != 0 || second == nil || second.KillmailID != secondKill || window.KillmailID != killID || !reflect.DeepEqual(second.Attackers, window.Attackers) {
+		t.Fatalf("shared fight lost seed identity or participants: %v", err)
+	}
+	shared.mu.Lock()
+	added := shared.stores - before
+	shared.mu.Unlock()
+	if added != 1 {
+		t.Fatalf("second seed added %d cache entries, want only a seed lookup", added)
 	}
 	reader := newCachedHomepageReader(pool, nil, opts.responseCache, opts.Commit)
 	losses, err := reader.BattleLosses(ctx, 1, killID)
@@ -216,6 +245,14 @@ func TestKillmailBattleSharesLookupAcrossTabsAndResolvesSavedReport(t *testing.T
 		t.Fatal("an isolated killmail unexpectedly resolved to a battle")
 	}
 
+	// The range and the shared participants can be evicted separately.
+	other.responseCache.DeleteMatching(ctx, "shrike:homepage:v1:"+reader.commit+":killmail-battle-window:*")
+	dbLess := Options{responseCache: newResponseCache(shared, 0), Commit: opts.Commit}
+	defer dbLess.responseCache.Close()
+	if _, _, err := readKillmailBattle(ctx, dbLess, killID); err == nil {
+		t.Fatal("an evicted participant cache without a database should return an error")
+	}
+
 	id, err := battle.Store(ctx, pool, &battle.Detected{
 		SolarSystemID: 30000142, RegionID: 10000002, Start: start,
 		End: start.Add(5 * time.Minute), DurationMinutes: 5,
@@ -223,8 +260,8 @@ func TestKillmailBattleSharesLookupAcrossTabsAndResolvesSavedReport(t *testing.T
 	if err != nil {
 		t.Fatal(err)
 	}
-	opts.responseCache.DeleteMatching(ctx, reader.cacheKey(fmt.Sprintf("killmail-battle:%d", killID)))
-	got, err := resolveConflictBattleWindow(ctx, opts, req, true)
+	invalidateConflictBattleCache(ctx, opts)
+	got, err := resolveConflictBattleWindow(ctx, opts, req, true, loadSavedConflictBattleWindow)
 	if err != nil || got == nil || got.BattleID != int32(id) {
 		t.Fatalf("killmail battle after its cache expires = %+v, %v; want battle %d", got, err, id)
 	}
@@ -252,5 +289,43 @@ func TestKillmailPageAndPublicAPIShareDetailCache(t *testing.T) {
 		if err := json.Unmarshal(w.Body.Bytes(), &data); err != nil || w.Code != http.StatusOK || data.TotalValue != page.TotalValue {
 			t.Fatalf("%s did not reuse the detail document: status %d, ISK %v, err = %v", path, w.Code, data.TotalValue, err)
 		}
+	}
+}
+
+func TestBattlePriceDeltasAndPilotMembership(t *testing.T) {
+	ctx, pool := localAPITestPool(t, "shrike_battle_analytics_")
+	if err := testfixtures.SeedBattleGenerator(ctx, pool); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := pool.Exec(ctx, `
+		INSERT INTO custom_prices (type_id, date, price) VALUES
+			(587,'2026-01-01',100), (587,'2026-12-01',150),
+			(101,'2026-01-01',25), (102,'2026-01-01',50);
+		INSERT INTO prices (type_id, region_id, date, average) VALUES
+			(587,10000002,'2026-01-01',40), (587,10000002,'2026-08-01',80),
+			(587,10000002,'2026-11-01',90), (587,10000033,'2026-08-01',200),
+			(100,10000002,'2026-01-01',20), (102,10000002,'2026-01-01',50);
+		INSERT INTO killmail_attackers (killmail_id, attacker_index, character_id, ship_type_id, damage_done, killmail_time)
+		VALUES (2000000001,10,999999,587,999,'2026-09-10'),
+		       (2000000001,11,999998,NULL,999,'2026-09-24T12:10:00Z');`); err != nil {
+		t.Fatal(err)
+	}
+	start, _ := time.Parse(time.RFC3339, testfixtures.GeneratorStart)
+	end := start.Add(30 * time.Minute)
+	got, err := loadConflictPriceDeltas(ctx, pool, []int32{587, 100, 101, 102, 587, 0}, end)
+	if err != nil || !reflect.DeepEqual(got, map[int32]float64{587: 70, 101: 25}) {
+		t.Fatalf("battle deltas = %v, err %v", got, err)
+	}
+	window := conflictBattleWindow{SystemIDs: []int32{30000142}, Start: start, End: end}
+	rows, err := loadBattleIntelPilots(ctx, pool, window)
+	if err != nil {
+		t.Fatal(err)
+	}
+	damage := make(map[int64]int64)
+	for _, pilot := range rows {
+		damage[conflictInt(pilot, "character_id")] = conflictInt(pilot, "damage_done")
+	}
+	if !reflect.DeepEqual(damage, map[int64]int64{70131: 8000, 70132: 10000, 70133: 1000}) {
+		t.Fatalf("pilot damage = %v", damage)
 	}
 }
