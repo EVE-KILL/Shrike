@@ -19,10 +19,10 @@ type PointParticipant struct {
 
 type pointCandidate struct {
 	characterID int32
-	damage      int64
+	damage      big.Int
 	finalBlow   bool
 	points      int64
-	remainder   *big.Int
+	remainder   big.Int
 }
 
 // AllocatePoints splits pool between distinct player characters. A fixed
@@ -30,75 +30,86 @@ type pointCandidate struct {
 // Integer leftovers use largest-remainder allocation, so the returned shares
 // always sum exactly to pool when at least one player participated.
 func AllocatePoints(pool, participationBasisPoints int64, participants []PointParticipant) map[int32]int64 {
-	result := make(map[int32]int64)
 	if pool <= 0 {
-		return result
+		return map[int32]int64{}
 	}
-	if participationBasisPoints < 0 {
-		participationBasisPoints = 0
-	}
-	if participationBasisPoints > 10_000 {
-		participationBasisPoints = 10_000
-	}
-
-	merged := make(map[int32]*pointCandidate)
-	for _, participant := range participants {
-		if participant.CharacterID == 0 {
+	// A lone player receives the whole pool, including when NPCs or several
+	// rows for that player appear on the same killmail.
+	var firstID int32
+	multiplePlayers := false
+	for _, p := range participants {
+		if p.CharacterID == 0 {
 			continue
 		}
-		candidate := merged[participant.CharacterID]
-		if candidate == nil {
-			candidate = &pointCandidate{characterID: participant.CharacterID}
-			merged[participant.CharacterID] = candidate
+		if firstID != 0 && firstID != p.CharacterID {
+			multiplePlayers = true
+			break
 		}
-		if participant.DamageDone > 0 {
-			candidate.damage += participant.DamageDone
-		}
-		candidate.finalBlow = candidate.finalBlow || participant.FinalBlow
+		firstID = p.CharacterID
 	}
-	if len(merged) == 0 {
-		return result
+	if firstID == 0 {
+		return map[int32]int64{}
 	}
+	if !multiplePlayers {
+		return map[int32]int64{firstID: pool}
+	}
+	participationBasisPoints = min(10_000, max(0, participationBasisPoints))
 
-	candidates := make([]*pointCandidate, 0, len(merged))
-	var totalDamage int64
-	for _, candidate := range merged {
-		candidates = append(candidates, candidate)
-		totalDamage += candidate.damage
-	}
-	if totalDamage <= 0 {
-		participationBasisPoints = 10_000
-		totalDamage = 1
-		for _, candidate := range candidates {
-			candidate.damage = 0
+	// The same map holds each character's slice index during merging and
+	// their final share after sorting.
+	result := make(map[int32]int64, len(participants))
+	candidates := make([]pointCandidate, 0, len(participants))
+	var totalDamage, damage big.Int
+	for _, p := range participants {
+		if p.CharacterID == 0 {
+			continue
 		}
+		index, ok := result[p.CharacterID]
+		if !ok {
+			index = int64(len(candidates))
+			result[p.CharacterID] = index
+			candidates = append(candidates, pointCandidate{characterID: p.CharacterID})
+		}
+		candidate := &candidates[index]
+		if p.DamageDone > 0 {
+			damage.SetInt64(p.DamageDone)
+			candidate.damage.Add(&candidate.damage, &damage)
+			totalDamage.Add(&totalDamage, &damage)
+		}
+		candidate.finalBlow = candidate.finalBlow || p.FinalBlow
+	}
+	if totalDamage.Sign() == 0 {
+		participationBasisPoints = 10_000
+		totalDamage.SetInt64(1)
 	}
 
 	// share = pool * (reserve/n + damagePart*damage/totalDamage).
-	// A common denominator lets QuoRem produce exact integer floors and exact
-	// remainders without floating-point drift, even on enormous fleet fights.
+	// Keep the common factors and scratch integers for the whole fight.
+	// Only the remainder needs independent storage for the tie-break below.
 	n := int64(len(candidates))
-	denominator := new(big.Int).Mul(big.NewInt(10_000*n), big.NewInt(totalDamage))
-	allocated := int64(0)
-	for _, candidate := range candidates {
-		reserveNumerator := new(big.Int).Mul(big.NewInt(participationBasisPoints), big.NewInt(totalDamage))
-		damageNumerator := new(big.Int).Mul(big.NewInt((10_000-participationBasisPoints)*n), big.NewInt(candidate.damage))
-		numerator := new(big.Int).Add(reserveNumerator, damageNumerator)
-		numerator.Mul(numerator, big.NewInt(pool))
-
-		quotient, remainder := new(big.Int), new(big.Int)
-		quotient.QuoRem(numerator, denominator, remainder)
+	denominator := new(big.Int).Mul(big.NewInt(n), big.NewInt(10_000))
+	denominator.Mul(denominator, &totalDamage)
+	reserve := new(big.Int).Mul(big.NewInt(participationBasisPoints), &totalDamage)
+	damageFactor := new(big.Int).Mul(big.NewInt(10_000-participationBasisPoints), big.NewInt(n))
+	poolValue := big.NewInt(pool)
+	var numerator, quotient big.Int
+	var allocated int64
+	for i := range candidates {
+		candidate := &candidates[i]
+		numerator.Mul(damageFactor, &candidate.damage)
+		numerator.Add(&numerator, reserve)
+		numerator.Mul(&numerator, poolValue)
+		quotient.QuoRem(&numerator, denominator, &candidate.remainder)
 		candidate.points = quotient.Int64()
-		candidate.remainder = remainder
 		allocated += candidate.points
 	}
 
 	sort.Slice(candidates, func(i, j int) bool {
-		if cmp := candidates[i].remainder.Cmp(candidates[j].remainder); cmp != 0 {
+		if cmp := candidates[i].remainder.Cmp(&candidates[j].remainder); cmp != 0 {
 			return cmp > 0
 		}
-		if candidates[i].damage != candidates[j].damage {
-			return candidates[i].damage > candidates[j].damage
+		if cmp := candidates[i].damage.Cmp(&candidates[j].damage); cmp != 0 {
+			return cmp > 0
 		}
 		if candidates[i].finalBlow != candidates[j].finalBlow {
 			return candidates[i].finalBlow
@@ -108,7 +119,8 @@ func AllocatePoints(pool, participationBasisPoints int64, participants []PointPa
 	for i := int64(0); i < pool-allocated; i++ {
 		candidates[i%n].points++
 	}
-	for _, candidate := range candidates {
+	for i := range candidates {
+		candidate := &candidates[i]
 		result[candidate.characterID] = candidate.points
 	}
 	return result

@@ -286,7 +286,7 @@ func streamFactionRange(
 			SELECT killmail_id
 			FROM killmail_attackers
 			WHERE killmail_time >= $1 AND killmail_time < $2
-			  AND faction_id IS NOT NULL
+			  AND faction_id IS NOT NULL AND character_id >= $3
 		)
 		SELECT k.killmail_id, k.killmail_time,
 		       coalesce(k.victim_faction_id, 0),
@@ -294,7 +294,7 @@ func streamFactionRange(
 		       coalesce(k.is_npc, false), coalesce(k.is_solo, false)
 		FROM relevant
 		JOIN killmails k USING (killmail_id)
-		ORDER BY k.killmail_id`, from, to)
+		ORDER BY k.killmail_id`, from, to, firstPlayerCharacterID)
 	if err != nil {
 		return err
 	}
@@ -353,10 +353,10 @@ func hydrateFactionAttackers(
 	}
 
 	rows, err := pool.Query(ctx, `
-		SELECT killmail_id, faction_id, coalesce(final_blow, false)
+		SELECT killmail_id, character_id, faction_id, coalesce(points, 0), coalesce(final_blow, false)
 		FROM killmail_attackers
 		WHERE killmail_id = ANY($1::bigint[])
-		  AND faction_id IS NOT NULL`, ids)
+		  AND faction_id IS NOT NULL AND character_id >= $2`, ids, firstPlayerCharacterID)
 	if err != nil {
 		return err
 	}
@@ -367,7 +367,9 @@ func hydrateFactionAttackers(
 		var attacker Attacker
 		if err := rows.Scan(
 			&killmailID,
+			&attacker.CharacterID,
 			&attacker.FactionID,
+			&attacker.Points,
 			&attacker.FinalBlow,
 		); err != nil {
 			return err

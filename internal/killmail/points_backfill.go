@@ -46,13 +46,9 @@ func BackfillPointShares(ctx context.Context, pool *pgxpool.Pool, fromID, toID i
 			input[i] = participants[i].PointParticipant
 		}
 		shares := AllocatePoints(currentPool, DefaultParticipationBasisPoints, input)
-		seen := make(map[int32]bool)
 		for _, participant := range participants {
-			points := int64(0)
-			if participant.CharacterID != 0 && !seen[participant.CharacterID] {
-				points = shares[participant.CharacterID]
-				seen[participant.CharacterID] = true
-			}
+			points := shares[participant.CharacterID]
+			delete(shares, participant.CharacterID)
 			updates = append(updates, updateRow{currentID, participant.index, points})
 		}
 		killmails++

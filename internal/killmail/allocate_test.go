@@ -1,6 +1,9 @@
 package killmail
 
-import "testing"
+import (
+	"math"
+	"testing"
+)
 
 func TestAllocatePointsDamageAndParticipation(t *testing.T) {
 	shares := AllocatePoints(100, 1_000, []PointParticipant{
@@ -64,5 +67,17 @@ func assertConserved(t *testing.T, pool int64, shares map[int32]int64) {
 	}
 	if total != pool {
 		t.Fatalf("allocated %d points from pool %d", total, pool)
+	}
+}
+
+func TestAllocatePointsLargeMergedDamage(t *testing.T) {
+	// Both a character's combined damage and the fleet total exceed int64.
+	shares := AllocatePoints(30, 0, []PointParticipant{
+		{CharacterID: 1, DamageDone: math.MaxInt64},
+		{CharacterID: 1, DamageDone: math.MaxInt64},
+		{CharacterID: 2, DamageDone: math.MaxInt64},
+	})
+	if shares[1] != 20 || shares[2] != 10 {
+		t.Errorf("shares = %v, want 20 and 10", shares)
 	}
 }

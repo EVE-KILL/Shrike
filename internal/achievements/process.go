@@ -3,7 +3,6 @@ package achievements
 import (
 	"context"
 	"fmt"
-	"slices"
 	"sort"
 	"strings"
 
@@ -60,10 +59,15 @@ func Process(ctx context.Context, pool *pgxpool.Pool, km Killmail) (int64, error
 	}
 
 	merged := mergeAwards(pending)
-	if err := upsert(ctx, pool, merged); err != nil {
-		return 0, err
-	}
-	if err := syncPoints(ctx, pool, merged); err != nil {
+	// The counters are additive. If refreshing a character total fails, roll
+	// them back too so the job can retry the entire killmail.
+	err := pgx.BeginFunc(ctx, pool, func(tx pgx.Tx) error {
+		if err := upsert(ctx, tx, merged); err != nil {
+			return err
+		}
+		return syncPoints(ctx, tx, merged)
+	})
+	if err != nil {
 		return 0, err
 	}
 	return int64(len(merged)), nil
@@ -272,39 +276,55 @@ func mergeAwards(in []award) []award {
 //
 // Multi-level trophies use explicit thresholds and cap at their fifth level.
 // Original achievements have one threshold and therefore retain one level.
-func upsert(ctx context.Context, pool *pgxpool.Pool, awards []award) error {
-	values := make([]string, 0, len(awards))
-	params := make([]any, 0, len(awards)*6)
-
-	for i, a := range awards {
-		base := i * 6
-		values = append(values, fmt.Sprintf("($%d::int, $%d::text, $%d::int, $%d::int, $%d::int, $%d::int[])",
+func upsert(ctx context.Context, tx pgx.Tx, awards []award) error {
+	// Bind thresholds once per definition. The number of parameters then
+	// depends only on the achievement catalog, even for the largest fights.
+	type awardGroup struct {
+		def                  Definition
+		characterIDs, deltas []int32
+	}
+	groups := make(map[string]*awardGroup)
+	for _, a := range awards {
+		g := groups[a.def.ID]
+		if g == nil {
+			g = &awardGroup{def: a.def}
+			groups[a.def.ID] = g
+		}
+		g.characterIDs = append(g.characterIDs, a.characterID)
+		g.deltas = append(g.deltas, a.delta)
+	}
+	values := make([]string, 0, len(groups))
+	params := make([]any, 0, len(groups)*6)
+	for _, g := range groups {
+		base := len(params)
+		values = append(values, fmt.Sprintf("($%d::int[], $%d::text, $%d::int[], $%d::int, $%d::int, $%d::int[])",
 			base+1, base+2, base+3, base+4, base+5, base+6))
-		params = append(params, a.characterID, a.def.ID, a.delta, a.def.Threshold,
-			a.def.SignedBasePoints(), a.def.Levels())
+		params = append(params, g.characterIDs, g.def.ID, g.deltas, g.def.Threshold,
+			g.def.SignedBasePoints(), g.def.Levels())
 	}
 
 	// The placeholders are generated from the slice length; every value is
 	// bound, never interpolated.
-	_, err := pool.Exec(ctx, `
+	_, err := tx.Exec(ctx, `
         INSERT INTO entity_achievements (
             entity_id, achievement_id, current_count, threshold,
             completion_tiers, is_completed, points, completed_at, last_updated,
 			level_thresholds, point_unit
         )
-        SELECT v.entity_id, v.achievement_id, v.delta, v.threshold,
+        SELECT a.entity_id, v.achievement_id, a.delta, v.threshold,
 		       level.value,
 		       level.value >= cardinality(v.thresholds),
 		       v.signed_base * level.value * (level.value + 1) / 2,
 		       CASE WHEN level.value >= cardinality(v.thresholds) THEN now() ELSE NULL END,
 		       now(), v.thresholds, v.signed_base
         FROM (VALUES `+strings.Join(values, ", ")+`)
-		     AS v(entity_id, achievement_id, delta, threshold, signed_base, thresholds)
+		     AS v(entity_ids, achievement_id, deltas, threshold, signed_base, thresholds)
+		CROSS JOIN LATERAL unnest(v.entity_ids, v.deltas) AS a(entity_id, delta)
 		CROSS JOIN LATERAL (
 			SELECT count(*)::int AS value FROM unnest(v.thresholds) target
-			WHERE target <= v.delta
+			WHERE target <= a.delta
 		) level
-        ORDER BY v.entity_id, v.achievement_id
+        ORDER BY a.entity_id, v.achievement_id
         ON CONFLICT (entity_id, achievement_id) DO UPDATE SET
             current_count = entity_achievements.current_count + EXCLUDED.current_count,
             threshold = EXCLUDED.threshold,
@@ -332,31 +352,28 @@ func upsert(ctx context.Context, pool *pgxpool.Pool, awards []award) error {
 // no delta to apply. The total exists at all because the "top by achievement
 // points" leaderboards would otherwise aggregate entity_achievements across
 // every member of an alliance on each request.
-func syncPoints(ctx context.Context, pool *pgxpool.Pool, awards []award) error {
-	seen := map[int32]bool{}
-	ids := make([]int32, 0, len(awards))
+func syncPoints(ctx context.Context, tx pgx.Tx, awards []award) error {
+	// mergeAwards already sorted these by character.
+	var ids []int32
 	for _, a := range awards {
-		if !seen[a.characterID] {
-			seen[a.characterID] = true
+		if len(ids) == 0 || ids[len(ids)-1] != a.characterID {
 			ids = append(ids, a.characterID)
 		}
 	}
-	slices.Sort(ids)
 
-	return pgx.BeginFunc(ctx, pool, func(tx pgx.Tx) error {
-		// UPDATE ... FROM does not guarantee its row-lock order. Take the
-		// character locks explicitly, in the same primary-key order used by
-		// killmail last-active updates, before refreshing the totals.
-		if _, err := tx.Exec(ctx, `
+	// UPDATE ... FROM does not guarantee its row-lock order. Take the
+	// character locks explicitly, in the same primary-key order used by
+	// killmail last-active updates, before refreshing the totals.
+	if _, err := tx.Exec(ctx, `
             SELECT character_id
             FROM characters
             WHERE character_id = ANY($1::int[])
             ORDER BY character_id
             FOR UPDATE`, ids); err != nil {
-			return fmt.Errorf("lock characters for achievement point sync: %w", err)
-		}
+		return fmt.Errorf("lock characters for achievement point sync: %w", err)
+	}
 
-		if _, err := tx.Exec(ctx, `
+	if _, err := tx.Exec(ctx, `
             UPDATE characters c
             SET achievement_points = COALESCE(sums.total, 0)
             FROM (
@@ -365,9 +382,9 @@ func syncPoints(ctx context.Context, pool *pgxpool.Pool, awards []award) error {
                 WHERE entity_id = ANY($1::int[])
                 GROUP BY entity_id
             ) sums
-            WHERE c.character_id = sums.entity_id`, ids); err != nil {
-			return fmt.Errorf("sync character achievement points: %w", err)
-		}
-		return nil
-	})
+            WHERE c.character_id = sums.entity_id
+              AND c.achievement_points IS DISTINCT FROM COALESCE(sums.total, 0)`, ids); err != nil {
+		return fmt.Errorf("sync character achievement points: %w", err)
+	}
+	return nil
 }

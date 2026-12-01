@@ -140,6 +140,7 @@ func Parse(
 	}
 
 	attackers := make([]Attacker, 0, len(km.Attackers))
+	participants := make([]PointParticipant, 0, len(km.Attackers))
 	for i, att := range km.Attackers {
 		shipTypeID := resolveAttackerShip(cache, att)
 		shipType, _ := cache.Type(shipTypeID)
@@ -159,23 +160,17 @@ func Parse(
 			SecurityStatus: att.SecurityStatus,
 			KillmailTime:   km.KillmailTime,
 		})
-	}
-	participants := make([]PointParticipant, 0, len(attackers))
-	for _, attacker := range attackers {
 		participants = append(participants, PointParticipant{
-			CharacterID: attacker.CharacterID,
-			DamageDone:  int64(attacker.DamageDone),
-			FinalBlow:   attacker.FinalBlow,
+			CharacterID: att.CharacterID,
+			DamageDone:  int64(att.DamageDone),
+			FinalBlow:   att.FinalBlow,
 		})
 	}
 	shares := AllocatePoints(int64(row.Points), DefaultParticipationBasisPoints, participants)
-	seenCharacters := make(map[int32]bool)
 	for i := range attackers {
-		characterID := attackers[i].CharacterID
-		if characterID != 0 && !seenCharacters[characterID] {
-			attackers[i].Points = shares[characterID]
-			seenCharacters[characterID] = true
-		}
+		id := attackers[i].CharacterID
+		attackers[i].Points = shares[id]
+		delete(shares, id) // Only the first row for a character receives its share.
 	}
 
 	parsed := &Parsed{Killmail: row, Attackers: attackers, Items: items}

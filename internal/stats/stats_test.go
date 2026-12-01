@@ -140,6 +140,10 @@ func TestFactionStatsCountEachSideOnceWithoutBreakdowns(t *testing.T) {
 
 func TestAddFactionsMatchesGeneralFactionRows(t *testing.T) {
 	km, attackers := fleetKill()
+	attackers = append(attackers,
+		Attacker{FactionID: 500010},
+		Attacker{CharacterID: 3_004_021, FactionID: 500010, FinalBlow: true, Points: 8},
+	)
 
 	all := NewAccumulator()
 	all.Add(km, attackers)
@@ -288,6 +292,30 @@ func TestDistinctHullsAreCountedOnce(t *testing.T) {
 	ab := a.Breakdowns[BreakdownKey{EntityAlliance, testIDBase + 20, DimShipFlown, 587}]
 	if ab == nil || ab.Kills != 1 {
 		t.Errorf("the alliance's ship-flown breakdown counted %v, want one Rifter contribution", ab)
+	}
+}
+
+func TestRepeatedPilotUsesLastAffiliationAndLastKnownHull(t *testing.T) {
+	km, attackers := fleetKill()
+	first := attackers[0]
+	second := Attacker{CharacterID: first.CharacterID, CorporationID: first.CorporationID + 1, AllianceID: first.AllianceID + 1}
+	a := NewAccumulator()
+	a.Add(km, []Attacker{first, second})
+	for _, key := range []BreakdownKey{
+		{EntityCorporation, second.CorporationID, DimShipFlown, first.ShipTypeID},
+		{EntityAlliance, second.AllianceID, DimShipFlown, first.ShipTypeID},
+	} {
+		if row := a.Breakdowns[key]; row == nil || row.Kills != 1 {
+			t.Errorf("missing hull for final affiliation %v", key)
+		}
+	}
+	for _, key := range []BreakdownKey{
+		{EntityCorporation, first.CorporationID, DimShipFlown, first.ShipTypeID},
+		{EntityAlliance, first.AllianceID, DimShipFlown, first.ShipTypeID},
+	} {
+		if row := a.Breakdowns[key]; row != nil {
+			t.Errorf("earlier affiliation also credited for hull: %v", key)
+		}
 	}
 }
 
@@ -774,18 +802,18 @@ func TestFactionAggregateReadsOnlyFactionKillmails(t *testing.T) {
 		) VALUES
 			($1, $4, 'stats-faction-victim', 30000142, 500004, 10, 1, false, false),
 			($2, $4, 'stats-faction-attacker', 30000142, NULL, 20, 2, false, true),
-			($3, $4, 'stats-no-faction', 30000142, NULL, 30, 3, false, false)`,
+			($3, $4, 'stats-npc-faction', 30000142, NULL, 30, 3, false, false)`,
 		firstID, firstID+1, firstID+2, testPeriod,
 	); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := pool.Exec(ctx, `
 		INSERT INTO killmail_attackers (
-			killmail_id, killmail_time, attacker_index, faction_id, final_blow
+			killmail_id, killmail_time, attacker_index, character_id, faction_id, points, final_blow
 		) VALUES
-			($1, $4, 0, NULL, true),
-			($2, $4, 0, 500001, true),
-			($3, $4, 0, NULL, true)`,
+			($1, $4, 0, NULL, NULL, 0, true),
+			($2, $4, 0, 90000001, 500001, 2, true),
+			($3, $4, 0, NULL, 500010, 0, true)`,
 		firstID, firstID+1, firstID+2, testPeriod,
 	); err != nil {
 		t.Fatal(err)
@@ -814,7 +842,7 @@ func TestFactionAggregateReadsOnlyFactionKillmails(t *testing.T) {
 	}
 
 	rows, err := pool.Query(ctx, `
-		SELECT entity_type, entity_id, kills, losses
+		SELECT entity_type, entity_id, kills, losses, points
 		FROM stats
 		WHERE period_type = $1 AND period_start = $2::date
 		ORDER BY entity_id`,
@@ -825,23 +853,23 @@ func TestFactionAggregateReadsOnlyFactionKillmails(t *testing.T) {
 	}
 	defer rows.Close()
 
-	got := make(map[int32][2]int64)
+	got := make(map[int32][3]int64)
 	for rows.Next() {
 		var entityType EntityType
 		var entityID int32
-		var kills, losses int64
-		if err := rows.Scan(&entityType, &entityID, &kills, &losses); err != nil {
+		var kills, losses, points int64
+		if err := rows.Scan(&entityType, &entityID, &kills, &losses, &points); err != nil {
 			t.Fatal(err)
 		}
 		if entityType != EntityFaction {
 			t.Fatalf("non-faction row written: entity type %d", entityType)
 		}
-		got[entityID] = [2]int64{kills, losses}
+		got[entityID] = [3]int64{kills, losses, points}
 	}
 	if err := rows.Err(); err != nil {
 		t.Fatal(err)
 	}
-	if got[500001] != [2]int64{1, 0} || got[500004] != [2]int64{0, 1} {
+	if got[500001] != [3]int64{1, 0, 2} || got[500004] != [3]int64{0, 1, 0} {
 		t.Fatalf("faction rows = %#v", got)
 	}
 }

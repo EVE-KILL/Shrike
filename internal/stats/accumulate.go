@@ -128,19 +128,15 @@ func (a *Accumulator) Add(km Killmail, attackers []Attacker) {
 
 	// Distinct attacker entities. The maps are what enforce "once per entity" —
 	// a corporation with five members on the mail is one entry here.
-	charDamage := map[int32]int64{}
-	charShip := map[int32]int32{}
-	charCorp := map[int32]int32{}
-	charAlliance := map[int32]int32{}
-	charPoints := map[int32]int64{}
-	corps := map[int32]bool{}
-	alliances := map[int32]bool{}
-	factions := map[int32]bool{}
-	shipTypes := map[int32]bool{}
-	corpPoints := map[int32]int64{}
-	alliancePoints := map[int32]int64{}
-	factionPoints := map[int32]int64{}
-	shipPoints := map[int32]int64{}
+	type characterTotals struct {
+		damage, points       int64
+		ship, corp, alliance int32
+	}
+	characters := make(map[int32]characterTotals)
+	corps := make(map[int32]int64)
+	alliances := make(map[int32]int64)
+	factions := make(map[int32]int64)
+	shipTypes := make(map[int32]int64)
 	var locationPoints int64
 
 	var fbChar, fbCorp, fbAlliance, fbFaction int32
@@ -150,37 +146,24 @@ func (a *Accumulator) Add(km Killmail, attackers []Attacker) {
 		// supplies their corporation, faction, and hull. Do not manufacture
 		// public entity statistics for those NPC identities.
 		if isPlayerCharacter(at.CharacterID) {
-			charDamage[at.CharacterID] += at.DamageDone
+			c := characters[at.CharacterID]
+			c.damage += at.DamageDone
+			c.points += at.Points
 			if at.ShipTypeID != 0 {
-				charShip[at.CharacterID] = at.ShipTypeID
+				c.ship = at.ShipTypeID
+				shipTypes[at.ShipTypeID] += at.Points
 			}
-			charCorp[at.CharacterID] = at.CorporationID
-			charAlliance[at.CharacterID] = at.AllianceID
-			charPoints[at.CharacterID] += at.Points
+			c.corp, c.alliance = at.CorporationID, at.AllianceID
+			characters[at.CharacterID] = c
 			locationPoints += at.Points
-			if at.CorporationID != 0 {
-				corpPoints[at.CorporationID] += at.Points
-			}
-			if at.AllianceID != 0 {
-				alliancePoints[at.AllianceID] += at.Points
-			}
-			if at.FactionID != 0 {
-				factionPoints[at.FactionID] += at.Points
-			}
-			if at.ShipTypeID != 0 {
-				shipPoints[at.ShipTypeID] += at.Points
-			}
 			if isPlayerCorporation(at.CorporationID) {
-				corps[at.CorporationID] = true
+				corps[at.CorporationID] += at.Points
 			}
 			if at.AllianceID != 0 {
-				alliances[at.AllianceID] = true
+				alliances[at.AllianceID] += at.Points
 			}
 			if at.FactionID != 0 {
-				factions[at.FactionID] = true
-			}
-			if at.ShipTypeID != 0 {
-				shipTypes[at.ShipTypeID] = true
+				factions[at.FactionID] += at.Points
 			}
 		}
 		if at.FinalBlow {
@@ -193,12 +176,12 @@ func (a *Accumulator) Add(km Killmail, attackers []Attacker) {
 
 	// --- Attacker-side headline counters ---
 
-	for charID, damage := range charDamage {
+	for charID, c := range characters {
 		r := a.stat(EntityCharacter, charID)
 		r.Kills++
 		r.IskDestroyed += v
-		r.Points += charPoints[charID]
-		r.DamageDealt += damage
+		r.Points += c.points
+		r.DamageDealt += c.damage
 		// The gang size on every kill, summed — divided by kills it gives the
 		// blob factor, which is why it accumulates rather than being averaged
 		// here.
@@ -211,11 +194,11 @@ func (a *Accumulator) Add(km Killmail, attackers []Attacker) {
 		}
 	}
 
-	for corpID := range corps {
+	for corpID, points := range corps {
 		r := a.stat(EntityCorporation, corpID)
 		r.Kills++
 		r.IskDestroyed += v
-		r.Points += corpPoints[corpID]
+		r.Points += points
 		if km.IsSolo {
 			r.SoloKills++
 		}
@@ -224,11 +207,11 @@ func (a *Accumulator) Add(km Killmail, attackers []Attacker) {
 		}
 	}
 
-	for allyID := range alliances {
+	for allyID, points := range alliances {
 		r := a.stat(EntityAlliance, allyID)
 		r.Kills++
 		r.IskDestroyed += v
-		r.Points += alliancePoints[allyID]
+		r.Points += points
 		if km.IsSolo {
 			r.SoloKills++
 		}
@@ -237,11 +220,11 @@ func (a *Accumulator) Add(km Killmail, attackers []Attacker) {
 		}
 	}
 
-	for factionID := range factions {
+	for factionID, points := range factions {
 		r := a.stat(EntityFaction, factionID)
 		r.Kills++
 		r.IskDestroyed += v
-		r.Points += factionPoints[factionID]
+		r.Points += points
 		if km.IsSolo {
 			r.SoloKills++
 		}
@@ -252,11 +235,11 @@ func (a *Accumulator) Add(km Killmail, attackers []Attacker) {
 
 	// One kill per distinct hull brought, so a fleet of twenty of the same ship
 	// credits that hull once.
-	for shipID := range shipTypes {
+	for shipID, points := range shipTypes {
 		r := a.stat(EntityShip, shipID)
 		r.Kills++
 		r.IskDestroyed += v
-		r.Points += shipPoints[shipID]
+		r.Points += points
 	}
 
 	// --- Victim-side headline counters ---
@@ -345,8 +328,26 @@ func (a *Accumulator) Add(km Killmail, attackers []Attacker) {
 		}
 	}
 
-	for charID := range charDamage {
-		killDim(EntityCharacter, charID, DimShipFlown, charShip[charID])
+	// Credit each hull once per organisation on this killmail, using the
+	// same final character affiliations and last known hull as its own row.
+	seenHulls := make(map[BreakdownKey]bool)
+	creditHull := func(t EntityType, orgID, shipID int32) {
+		key := BreakdownKey{t, orgID, DimShipFlown, shipID}
+		if !seenHulls[key] {
+			seenHulls[key] = true
+			killDim(t, orgID, DimShipFlown, shipID)
+		}
+	}
+	for charID, c := range characters {
+		if c.ship != 0 {
+			if isPlayerCorporation(c.corp) {
+				creditHull(EntityCorporation, c.corp, c.ship)
+			}
+			if c.alliance != 0 {
+				creditHull(EntityAlliance, c.alliance, c.ship)
+			}
+		}
+		killDim(EntityCharacter, charID, DimShipFlown, c.ship)
 		killDim(EntityCharacter, charID, DimSystem, km.SolarSystemID)
 		killDim(EntityCharacter, charID, DimConstellation, km.ConstellationID)
 		killDim(EntityCharacter, charID, DimRegion, km.RegionID)
@@ -354,25 +355,12 @@ func (a *Accumulator) Add(km Killmail, attackers []Attacker) {
 		killDim(EntityCharacter, charID, DimKilledAlliance, km.VictimAllianceID)
 	}
 
-	// The organisation-level breakdowns mirror the character ones. SHIP_FLOWN
-	// is one contribution per distinct hull the organisation brought to this
-	// killmail, matching the authoritative TS catchup/backfill SQL. The TS live
-	// writer accidentally emits one contribution per member and relies on its
-	// merge to sum them, which means a catchup later changes the same daily row.
-	// Deduplicating here keeps live ingest and rebuilds convergent.
 	for corpID := range corps {
 		killDim(EntityCorporation, corpID, DimSystem, km.SolarSystemID)
 		killDim(EntityCorporation, corpID, DimConstellation, km.ConstellationID)
 		killDim(EntityCorporation, corpID, DimRegion, km.RegionID)
 		killDim(EntityCorporation, corpID, DimKilledCorporation, km.VictimCorporationID)
 		killDim(EntityCorporation, corpID, DimKilledAlliance, km.VictimAllianceID)
-		seenShips := map[int32]bool{}
-		for charID, shipID := range charShip {
-			if charCorp[charID] == corpID && !seenShips[shipID] {
-				seenShips[shipID] = true
-				killDim(EntityCorporation, corpID, DimShipFlown, shipID)
-			}
-		}
 	}
 
 	for allyID := range alliances {
@@ -381,13 +369,6 @@ func (a *Accumulator) Add(km Killmail, attackers []Attacker) {
 		killDim(EntityAlliance, allyID, DimRegion, km.RegionID)
 		killDim(EntityAlliance, allyID, DimKilledCorporation, km.VictimCorporationID)
 		killDim(EntityAlliance, allyID, DimKilledAlliance, km.VictimAllianceID)
-		seenShips := map[int32]bool{}
-		for charID, shipID := range charShip {
-			if charAlliance[charID] == allyID && !seenShips[shipID] {
-				seenShips[shipID] = true
-				killDim(EntityAlliance, allyID, DimShipFlown, shipID)
-			}
-		}
 	}
 
 	// --- Victim-side breakdowns ---
@@ -435,26 +416,25 @@ func (a *Accumulator) Add(km Killmail, attackers []Attacker) {
 // faction portions of Add: one attacker-side kill per distinct faction on the
 // mail, plus one victim-side loss.
 func (a *Accumulator) AddFactions(km Killmail, attackers []Attacker) {
-	factions := make(map[int32]struct{})
 	factionPoints := make(map[int32]int64)
 	var finalBlowFactionID int32
 	for _, attacker := range attackers {
+		if !isPlayerCharacter(attacker.CharacterID) {
+			continue
+		}
 		if attacker.FactionID != 0 {
-			factions[attacker.FactionID] = struct{}{}
-			if attacker.CharacterID != 0 {
-				factionPoints[attacker.FactionID] += attacker.Points
-			}
+			factionPoints[attacker.FactionID] += attacker.Points
 		}
 		if attacker.FinalBlow {
 			finalBlowFactionID = attacker.FactionID
 		}
 	}
 
-	for factionID := range factions {
+	for factionID, points := range factionPoints {
 		row := a.stat(EntityFaction, factionID)
 		row.Kills++
 		row.IskDestroyed += km.TotalValue
-		row.Points += factionPoints[factionID]
+		row.Points += points
 		if km.IsSolo {
 			row.SoloKills++
 		}
