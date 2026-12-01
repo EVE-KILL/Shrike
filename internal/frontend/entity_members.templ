@@ -17,12 +17,22 @@ templ entityMembers(view entityMembersView) {
 					</summary>
 					<div class="entity-corp-filter-menu">
 						<input type="search" placeholder="Filter corporations…" aria-label="Filter corporations" data-corp-search/>
-						<div class="entity-corp-filter-list">
-							<button type="button" data-member-corp="0">All Corporations</button>
-							for _, corp := range view.Corps.Corporations {
-								<button type="button" data-member-corp={ strconv.FormatInt(corp.CorporationID, 10) } data-corp-name={ corp.Name } data-corp-ticker={ corp.Ticker }><img src={ eveEntityImage("corporation", corp.CorporationID, 32) } alt="" width="16" height="16" loading="lazy"/><span>{ corp.Name }</span><small>[{ corp.Ticker }]</small></button>
-							}
-						</div>
+						{{ version := entityPickerVersion(view.Corps.Corporations) }}
+						if version != "" && version == view.PickerVersion {
+							<div data-member-retain-picker={ version }></div>
+						} else {
+							<div
+								class="entity-corp-filter-list"
+								if version != "" {
+									data-member-picker-version={ version }
+								}
+							>
+								<button type="button" data-member-corp="0">All Corporations</button>
+								for _, corp := range view.Corps.Corporations {
+									<button type="button" data-member-corp={ strconv.FormatInt(corp.CorporationID, 10) } data-corp-name={ corp.Name } data-corp-ticker={ corp.Ticker }><img src={ eveEntityImage("corporation", corp.CorporationID, 32) } alt="" width="16" height="16" loading="lazy"/><span>{ corp.Name }</span><small>[{ corp.Ticker }]</small></button>
+								}
+							</div>
+						}
 					</div>
 				</details>
 			}

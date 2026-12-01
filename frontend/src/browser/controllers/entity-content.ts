@@ -38,6 +38,7 @@ export class EntityContentController extends FragmentSections<Part> {
   connect() {this.alive = true;if(this.element.closest<HTMLElement>('.entity-page')?.dataset.entityReady !== 'false') this.activate()}
   activate() {
     if(!this.alive) return
+    this.syncKillPager()
     if(this.activated) {for(const run of [...this.intents.values()]) run();if(!this.intelLoaded && !this.intelRead && this.element.querySelector('[data-entity-intel]')) void this.intel(this.intelDays);this.startLive();return}
     this.activated = true
     if(this.element.querySelector('[data-entity-intel]')) void this.intel(90)
@@ -107,7 +108,21 @@ export class EntityContentController extends FragmentSections<Part> {
   private async members(choice:MemberChoice) {
     if(!validPage(choice.page) || !memberSort(choice.sort) || ![0,7,30,90].includes(choice.activity) || choice.corporation_id !== 0 && !searchID(choice.corporation_id)) return
     this.memberChoice = choice;const {kind,id} = this.identity,params = new URLSearchParams({page:String(choice.page),sort:choice.sort,activity:String(choice.activity)});if(choice.corporation_id) params.set('corporation_id',String(choice.corporation_id))
-    await this.read('members',()=>this.element.querySelector('[data-entity-members]'),`/_fragments/entity/members/${kind}/${id}?${params}`,'[data-entity-members]','Could not load members. Try again.',next=>{if(next.dataset.kind !== kind || searchID(next.dataset.id) !== id || Number(next.dataset.page) !== choice.page || next.dataset.sort !== choice.sort || Number(next.dataset.activity) !== choice.activity || Number(next.dataset.corp) !== choice.corporation_id) throw new Error('Invalid member list')},()=>{this.memberChoice = undefined})
+    const picker = this.element.querySelector<HTMLElement>('[data-entity-members] [data-member-picker-version]')
+    const version = picker?.dataset.memberPickerVersion
+    if(kind === 'alliance' && version) params.set('picker',version)
+    await this.read('members',()=>this.element.querySelector('[data-entity-members]'),`/_fragments/entity/members/${kind}/${id}?${params}`,'[data-entity-members]','Could not load members. Try again.',next=>{
+      if(next.dataset.kind !== kind || searchID(next.dataset.id) !== id || Number(next.dataset.page) !== choice.page || next.dataset.sort !== choice.sort || Number(next.dataset.activity) !== choice.activity || Number(next.dataset.corp) !== choice.corporation_id) throw new Error('Invalid member list')
+      const slot = next.querySelector<HTMLElement>('[data-member-retain-picker]')
+      if(slot && (!picker || !version || !this.element.contains(picker) || slot.dataset.memberRetainPicker !== version)) throw new Error('Invalid corporation picker')
+    },next=>{
+      const slot = next.querySelector('[data-member-retain-picker]')
+      if(slot && picker) {
+        for(const filtered of picker.querySelectorAll<HTMLElement>('[hidden]')) filtered.hidden = false
+        slot.replaceWith(picker)
+      }
+      this.memberChoice = undefined
+    })
   }
   private async corporations(sort:'name'|'members',dir:'asc'|'desc') {
     const {id} = this.identity,params = new URLSearchParams({sort,dir})
@@ -120,9 +135,18 @@ export class EntityContentController extends FragmentSections<Part> {
   }
   private async kills(page:number,limit:number) {
     const current = this.list;if(!this.alive || !current) return
-    const params = this.cursors.params(current,page,limit),role = current.dataset.role,group = searchID(current.dataset.shipGroup);if(!params || !['combined','kills','losses'].includes(role ?? '')) return
+    const params = this.cursors.params(current,page,limit,true),role = current.dataset.role,group = searchID(current.dataset.shipGroup);if(!params || !['combined','kills','losses'].includes(role ?? '')) return
     params.set('role',role!);if(group) params.set('ship_group',String(group));const {kind,id} = this.identity,countAtStart = this.newCount
-    await this.read('kills',()=>this.list,`/_fragments/entity/killlist/${kind}/${id}?${params}`,'#entity-kill-list','Could not load kills. Try again.',next=>{if(!matchingKillPage(next,kind,page,limit) || searchID(next.dataset.entityId) !== id || next.dataset.role !== role || Number(next.dataset.shipGroup) !== group) throw new Error('Invalid kill list')},()=>{if(page === 1) this.newCount = Math.max(0,this.newCount-countAtStart);this.setConnected(this.relay?.connected ?? false);this.showNewCount();this.updateTimes()})
+    await this.read('kills',()=>this.list,`/_fragments/entity/killlist/${kind}/${id}?${params}`,'#entity-kill-list','Could not load kills. Try again.',next=>{if(!matchingKillPage(next,kind,page,limit) || searchID(next.dataset.entityId) !== id || next.dataset.role !== role || Number(next.dataset.shipGroup) !== group) throw new Error('Invalid kill list')},()=>{if(page === 1) this.newCount = Math.max(0,this.newCount-countAtStart);this.syncKillPager();this.setConnected(this.relay?.connected ?? false);this.showNewCount();this.updateTimes()})
+  }
+  private syncKillPager() {
+    const list = this.list
+    if(!list) return
+    const limit = Number(list.dataset.limit)
+    for(const button of list.querySelectorAll<HTMLButtonElement>('[data-kill-page]:not(:disabled)')) {
+      const page = Number(button.dataset.killPage)
+      if(!this.cursors.params(list,page,limit,true)) button.disabled = true
+    }
   }
   private setConnected(connected:boolean) {const dot = this.list?.querySelector<HTMLElement>('.kill-live-dot');if(dot) {dot.classList.toggle('connected',connected);dot.title = connected ? 'Live — connected' : 'Disconnected';dot.setAttribute('aria-label',dot.title)}}
   private showNewCount() {const button = this.list?.querySelector<HTMLElement>('.new-kills');if(button) {button.hidden = !this.newCount;const count = button.querySelector('span');if(count) count.textContent = String(this.newCount)}}

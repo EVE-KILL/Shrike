@@ -1,6 +1,7 @@
 package frontend
 
 import (
+	"crypto/sha256"
 	"fmt"
 	"net/http"
 	"strconv"
@@ -11,12 +12,26 @@ import (
 )
 
 type entityMembersView struct {
-	Kind, Sort string
-	ID         int64
-	Activity   int
-	CorpID     int64
-	Data       api.EntityMembersData
-	Corps      api.EntityCorporationsData
+	Kind, Sort    string
+	PickerVersion string
+	ID            int64
+	Activity      int
+	CorpID        int64
+	Data          api.EntityMembersData
+	Corps         api.EntityCorporationsData
+}
+
+// Only large pickers benefit from retaining their options across member reads.
+// Include order and every displayed value so a directory change refreshes them.
+func entityPickerVersion(corps []api.EntityCorporation) string {
+	if len(corps) < 64 {
+		return ""
+	}
+	digest := sha256.New()
+	for _, corp := range corps {
+		_, _ = fmt.Fprintf(digest, "%d:%q:%q\n", corp.CorporationID, corp.Name, corp.Ticker)
+	}
+	return fmt.Sprintf("%x", digest.Sum(nil)[:16])
 }
 
 type entityCorporationsView struct {
@@ -67,7 +82,7 @@ func (s *site) entityMembersFragment(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "Could not load members", http.StatusServiceUnavailable)
 		return
 	}
-	view := entityMembersView{Kind: kind, ID: id, Sort: sortBy, Activity: activity, CorpID: corpID, Data: data}
+	view := entityMembersView{Kind: kind, ID: id, Sort: sortBy, Activity: activity, CorpID: corpID, Data: data, PickerVersion: r.URL.Query().Get("picker")}
 	if kind == "alliance" {
 		view.Corps, err = s.options.Entities.EntityCorporations(r.Context(), id, "members", "desc")
 		if err != nil {

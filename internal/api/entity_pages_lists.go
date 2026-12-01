@@ -22,12 +22,12 @@ func loadEntityPageMembers(
 	limit := min(max(entityPageQueryInt(req.Query.Get("limit"), 100), 1), 200)
 	offset64 := min(int64(page-1)*int64(limit), math.MaxInt32)
 	sortBy := req.Query.Get("sort")
-	orderBy := "name ASC"
+	sortColumn, direction := "name", "ASC"
 	switch sortBy {
 	case "last_active":
-		orderBy = "last_active DESC NULLS LAST"
+		sortColumn, direction = "last_active", "DESC NULLS LAST"
 	case "security_status":
-		orderBy = "security_status DESC NULLS LAST"
+		sortColumn, direction = "security_status", "DESC NULLS LAST"
 	}
 
 	args := []any{id}
@@ -54,17 +54,18 @@ func loadEntityPageMembers(
 	args = append(args, limit, offset64)
 	limitParam, offsetParam := len(args)-1, len(args)
 
+	// The count and sort share all filtered IDs. Keep this potentially large
+	// set narrow, and fetch the remaining member fields only for the page.
 	rows, err := queryMaps(ctx, opts.DB, fmt.Sprintf(`
 		WITH filtered AS (
-			SELECT character_id, name, security_status, last_active,
-			       corporation_id
+			SELECT character_id, %s AS sort_key
 			FROM characters
 			WHERE %s
 		), totals AS (
 			SELECT COUNT(*)::bigint AS total FROM filtered
 		), page AS (
 			SELECT * FROM filtered
-			ORDER BY %s
+			ORDER BY sort_key %s
 			LIMIT $%d OFFSET $%d
 		), recent AS (
 			SELECT s.entity_id AS character_id,
@@ -76,17 +77,18 @@ func loadEntityPageMembers(
 			  AND s.entity_id IN (SELECT character_id FROM page)
 			GROUP BY s.entity_id
 		)
-		SELECT p.character_id, p.name,
-		       COALESCE(p.security_status, 0)::real AS security_status,
-		       p.last_active, p.corporation_id,
+		SELECT p.character_id, detail.name,
+		       COALESCE(detail.security_status, 0)::real AS security_status,
+		       detail.last_active, detail.corporation_id,
 		       COALESCE(r.kills, 0)::bigint AS kills_90d,
 		       COALESCE(r.losses, 0)::bigint AS losses_90d,
 		       totals.total
 		FROM totals
 		LEFT JOIN page p ON true
+		LEFT JOIN characters detail ON detail.character_id = p.character_id
 		LEFT JOIN recent r ON r.character_id = p.character_id
-		ORDER BY %s`,
-		where, orderBy, limitParam, offsetParam, orderBy,
+		ORDER BY %s %s`,
+		sortColumn, where, direction, limitParam, offsetParam, sortColumn, direction,
 	), args...)
 	if err != nil {
 		return nil, err
@@ -318,6 +320,10 @@ func loadEntityPageTopLists(
 	id int64,
 	req *legacyRequest,
 ) (any, error) {
+	return readEntityPageTopLists(ctx, opts, kind, id, req, true)
+}
+
+func readEntityPageTopLists(ctx context.Context, opts Options, kind string, id int64, req *legacyRequest, withISK bool) (any, error) {
 	entityType, ok := entityPageStatsType(kind)
 	if !ok {
 		return nil, apiError(http.StatusBadRequest, "Invalid entity type")
@@ -340,13 +346,16 @@ func loadEntityPageTopLists(
 		args = append(args, fromDate)
 		dateSQL = fmt.Sprintf(" AND b.period_start >= $%d::date", len(args))
 	}
+	// The HTML sidebar shows counts. Public responses also include ISK for
+	// each direction, so calculate that measure only for those callers.
+	iskColumn := ""
+	if withISK {
+		iskColumn = ", COALESCE(SUM(CASE WHEN b.dim_category IN (21, 22) THEN b.isk_lost ELSE b.isk_destroyed END), 0)::double precision AS isk_value"
+	}
 	breakdownSQL := fmt.Sprintf(`
 		WITH grouped AS (
 			SELECT b.dim_category, b.dim_id,
-			       COALESCE(SUM(b.kills), 0)::bigint AS kills,
-			       COALESCE(SUM(b.losses), 0)::bigint AS losses,
-			       COALESCE(SUM(b.isk_destroyed), 0)::double precision AS isk_destroyed,
-			       COALESCE(SUM(b.isk_lost), 0)::double precision AS isk_lost
+			       COALESCE(SUM(CASE WHEN b.dim_category IN (21, 22) THEN b.losses ELSE b.kills END), 0)::bigint AS count%s
 			FROM stats_breakdowns b
 			WHERE b.entity_type = $1 AND b.entity_id = $2
 			  AND b.period_type = $3
@@ -356,9 +365,7 @@ func loadEntityPageTopLists(
 			SELECT grouped.*,
 			       ROW_NUMBER() OVER (
 			         PARTITION BY dim_category
-			         ORDER BY CASE
-			           WHEN dim_category IN (21, 22) THEN losses ELSE kills
-			         END DESC, dim_id
+			         ORDER BY count DESC, dim_id
 			       ) AS rank
 			FROM grouped
 		)
@@ -376,16 +383,37 @@ func loadEntityPageTopLists(
 		LEFT JOIN corporations executor
 		  ON executor.corporation_id = a.executor_corporation_id
 		WHERE r.rank <= 10
-		ORDER BY r.dim_category, r.rank`, dateSQL)
+		ORDER BY r.dim_category, r.rank`, iskColumn, dateSQL)
 	queries := []databaseQuery{{SQL: breakdownSQL, Args: args}}
 	if kind == entityPageCharacter {
 		since := time.Date(1900, 1, 1, 0, 0, 0, 0, time.UTC)
 		if days > 0 {
 			since = time.Now().UTC().AddDate(0, 0, -minInt(days, 100000))
 		}
+		victimKeys := ""
+		victims := `(SELECT killmail_id,total_value FROM killmails
+			WHERE victim_character_id=$1 AND killmail_time >= $2) k`
+		if !withISK && days == 7 {
+			// A pilot's recent losses can be spread across a long indexed
+			// history. Read just the distinct system/time keys from the
+			// covering index, then fetch every matching kill at each key.
+			// The row bound covers the entire non-null int4 system domain
+			// and exposes both trailing columns to the generic planner.
+			victimKeys = `victim_keys AS MATERIALIZED (
+				SELECT DISTINCT ON (solar_system_id,killmail_time) solar_system_id,killmail_time
+				FROM killmails WHERE victim_character_id=$1 AND killmail_time >= $2
+				AND (solar_system_id,killmail_time) >= ((-2147483648)::int,$2)
+				ORDER BY solar_system_id,killmail_time
+			),`
+			victims = `victim_keys v CROSS JOIN LATERAL (
+				SELECT killmail_id,total_value FROM killmails
+				WHERE victim_character_id=$1 AND solar_system_id=v.solar_system_id
+				  AND killmail_time=v.killmail_time OFFSET 0
+			) k`
+		}
 		queries = append(queries, databaseQuery{
 			SQL: `
-				WITH killed AS (
+				WITH ` + victimKeys + ` killed AS (
 					SELECT 0 AS direction, k.victim_character_id::bigint AS id,
 					       COUNT(DISTINCT k.killmail_id)::bigint AS count,
 					       COALESCE(SUM(k.total_value), 0)::double precision AS isk_value
@@ -401,11 +429,9 @@ func loadEntityPageTopLists(
 					SELECT 1 AS direction, actor.character_id::bigint AS id,
 					       COUNT(DISTINCT actor.killmail_id)::bigint AS count,
 					       COALESCE(SUM(k.total_value), 0)::double precision AS isk_value
-					FROM killmails k
+					FROM ` + victims + `
 					JOIN killmail_attackers actor ON actor.killmail_id = k.killmail_id
-					WHERE k.victim_character_id = $1
-					  AND k.killmail_time >= $2
-					  AND actor.character_id IS NOT NULL
+					WHERE actor.character_id IS NOT NULL
 					GROUP BY actor.character_id
 					ORDER BY count DESC
 					LIMIT 10
@@ -434,22 +460,18 @@ func loadEntityPageTopLists(
 	}
 	for _, row := range results[0] {
 		category := int64OrZero(row["dim_category"])
-		item := map[string]any{
-			"id": row["dim_id"], "name": row["name"],
-			"palette": row["palette"],
+		item := map[string]any{"id": row["dim_id"], "name": row["name"], "count": row["count"], "palette": row["palette"]}
+		if withISK {
+			item["isk_value"] = row["isk_value"]
 		}
 		switch category {
 		case dimKilledCorporation:
-			item["count"], item["isk_value"] = row["kills"], row["isk_destroyed"]
 			killed["corporations"] = append(killed["corporations"], item)
 		case dimKilledAlliance:
-			item["count"], item["isk_value"] = row["kills"], row["isk_destroyed"]
 			killed["alliances"] = append(killed["alliances"], item)
 		case dimDiesToCorporation:
-			item["count"], item["isk_value"] = row["losses"], row["isk_lost"]
 			killedBy["corporations"] = append(killedBy["corporations"], item)
 		case dimDiesToAlliance:
-			item["count"], item["isk_value"] = row["losses"], row["isk_lost"]
 			killedBy["alliances"] = append(killedBy["alliances"], item)
 		}
 	}
@@ -635,6 +657,45 @@ func loadEntityPageKilllist(
 	after := int64(entityPageQueryInt(req.Query.Get("after"), 0))
 	page := entityPageQueryInt(req.Query.Get("page"), 0)
 	shipGroup := int64(entityPageQueryInt(req.Query.Get("ship_group"), 0))
+	result, err := readEntityKilllist(ctx, opts.DB, config, id, role, limit, after, page, shipGroup, true)
+	if err != nil {
+		return nil, err
+	}
+	rows := result.rows
+	paths, err := loadEntityKilllistMarketPaths(ctx, opts.DB, rows)
+	if err != nil {
+		return nil, err
+	}
+	for _, row := range rows {
+		groupID := int64OrZero(row["_ship_market_group_id"])
+		row["ship_market_path"] = paths[groupID]
+		delete(row, "_ship_market_group_id")
+	}
+	response := map[string]any{
+		"kills": rows, "hasMore": result.hasMore, "cursor": nil,
+	}
+	if result.cursor != nil {
+		response["cursor"] = *result.cursor
+	}
+	if result.totalPages > 0 {
+		response["totalPages"] = result.totalPages
+	}
+	return response, nil
+}
+
+type entityKilllistResult struct {
+	rows       []map[string]any
+	hasMore    bool
+	cursor     *int64
+	totalPages int
+}
+
+// Both consumers use the same ordering, enrichment joins and pagination. Only
+// the public API adds the recursive market paths to the returned rows.
+func readEntityKilllist(
+	ctx context.Context, db Database, config entityKilllistConfig, id int64,
+	role string, limit int, after int64, page int, shipGroup int64, publicFields bool,
+) (entityKilllistResult, error) {
 	scope := buildEntityKilllistScopePlan(
 		config, role, id, limit, after, page, shipGroup,
 	)
@@ -642,6 +703,10 @@ func loadEntityPageKilllist(
 	limitParameter, offsetParameter := len(args)-1, len(args)
 	// Select the ordered page before resolving names and final blows. Combined
 	// roles and deeper offsets can produce many more candidates than we display.
+	extraColumns := ""
+	if publicFields {
+		extraColumns = ", k.killmail_hash, k.victim_faction_id, ship.market_group_id AS _ship_market_group_id, ship.meta_group_id"
+	}
 	killSQL := fmt.Sprintf(`
 		WITH page AS (
 			SELECT k.*
@@ -649,7 +714,7 @@ func loadEntityPageKilllist(
 			ORDER BY %s
 			LIMIT $%d OFFSET $%d
 		)
-		SELECT k.killmail_id, k.killmail_hash, k.killmail_time,
+		SELECT k.killmail_id, k.killmail_time,
 		       COALESCE(k.total_value, 0)::double precision AS total_value,
 		       COALESCE(k.attacker_count, 0)::int AS attacker_count,
 		       COALESCE(k.is_npc, false) AS is_npc,
@@ -658,12 +723,9 @@ func loadEntityPageKilllist(
 		       ship.name AS ship_name,
 		       k.victim_ship_group_id AS ship_group_id,
 		       ship_group.name AS ship_group_name,
-		       ship.market_group_id AS _ship_market_group_id,
-		       ship.meta_group_id,
 		       k.victim_character_id, victim_char.name AS victim_character_name,
 		       k.victim_corporation_id, victim_corp.name AS victim_corporation_name,
 		       k.victim_alliance_id, victim_ally.name AS victim_alliance_name,
-		       k.victim_faction_id,
 		       final.character_id AS final_blow_character_id,
 		       final_char.name AS final_blow_character_name,
 		       final.corporation_id AS final_blow_corporation_id,
@@ -674,7 +736,7 @@ func loadEntityPageKilllist(
 		       final_ship.name AS final_blow_ship_name,
 		       k.solar_system_id, system.system_name AS solar_system_name,
 		       system.security AS solar_system_security,
-		       k.region_id, region.name AS region_name
+		       k.region_id, region.name AS region_name%s
 		FROM page k
 		LEFT JOIN LATERAL (
 			SELECT character_id, corporation_id, alliance_id, ship_type_id
@@ -703,7 +765,7 @@ func loadEntityPageKilllist(
 		  ON system.solar_system_id = k.solar_system_id
 		LEFT JOIN regions region ON region.region_id = k.region_id
 		ORDER BY %s`,
-		scope.SQL, scope.Order, limitParameter, offsetParameter, scope.Order,
+		scope.SQL, scope.Order, limitParameter, offsetParameter, extraColumns, scope.Order,
 	)
 
 	queries := []databaseQuery{{SQL: killSQL, Args: args}}
@@ -725,43 +787,29 @@ func loadEntityPageKilllist(
 			Args: []any{config.EntityType, id},
 		})
 	}
-	results, err := queryMapsConcurrent(ctx, opts.DB, queries...)
+	results, err := queryMapsConcurrent(ctx, db, queries...)
 	if err != nil {
-		return nil, err
+		return entityKilllistResult{}, err
 	}
 	rows := results[0]
 	hasMore := len(rows) > limit
 	if hasMore {
 		rows = rows[:limit]
 	}
-	paths, err := loadEntityKilllistMarketPaths(ctx, opts.DB, rows)
-	if err != nil {
-		return nil, err
-	}
-	for _, row := range rows {
-		groupID := int64OrZero(row["_ship_market_group_id"])
-		row["ship_market_path"] = paths[groupID]
-		delete(row, "_ship_market_group_id")
-	}
-	var cursor any
+	result := entityKilllistResult{rows: rows, hasMore: hasMore}
 	if len(rows) > 0 && !scope.Numbered {
-		cursor = rows[len(rows)-1]["killmail_id"]
-	}
-	response := map[string]any{
-		"kills": rows, "hasMore": hasMore, "cursor": cursor,
+		result.cursor = new(int64OrZero(rows[len(rows)-1]["killmail_id"]))
 	}
 	if includeTotal {
 		total := int64OrZero(firstOrEmpty(results[1])["total"])
 		if total > 0 {
-			totalPages := max(int64(math.Ceil(float64(total)/float64(limit))), 1)
-			response["totalPages"] = totalPages
+			result.totalPages = int(math.Ceil(float64(total) / float64(limit)))
 			if scope.Numbered {
-				response["hasMore"] = int64(page) < totalPages
-				response["cursor"] = nil
+				result.hasMore = page < result.totalPages
 			}
 		}
 	}
-	return response, nil
+	return result, nil
 }
 
 func loadEntityKilllistMarketPaths(

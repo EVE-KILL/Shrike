@@ -153,10 +153,6 @@ func loadEntityTopLeft(
 	if kind == entityPageAlliance {
 		memberColumn = "alliance_id"
 	}
-	falseQuery := `
-		SELECT NULL::bigint AS id, NULL::text AS name,
-		       NULL::double precision AS count
-		WHERE false`
 	queries := []databaseQuery{
 		{
 			SQL: fmt.Sprintf(`
@@ -226,7 +222,6 @@ func loadEntityTopLeft(
 				LIMIT 10`, attackerColumn),
 			Args: []any{id, since},
 		},
-		{SQL: falseQuery},
 		{
 			SQL: fmt.Sprintf(`
 				SELECT character_id AS id, name,
@@ -237,10 +232,11 @@ func loadEntityTopLeft(
 				LIMIT 10`, memberColumn),
 			Args: []any{id},
 		},
-		{SQL: falseQuery},
 	}
+	keys := []string{"charactersByKills", "charactersByPoints", "charactersByIsk", "soloKillers", "achievementPoints"}
 	if kind == entityPageAlliance {
-		queries[4] = databaseQuery{
+		keys = append(keys, "corporationsByKills")
+		queries = append(queries, databaseQuery{
 			SQL: `
 				SELECT attacker.corporation_id AS id, corporation.name,
 				       corporation.palette,
@@ -256,10 +252,11 @@ func loadEntityTopLeft(
 				ORDER BY count DESC
 				LIMIT 10`,
 			Args: []any{id, since},
-		}
+		})
 	}
 	if kind == entityPageCorporation {
-		queries[6] = databaseQuery{
+		keys = append(keys, "recentMembers")
+		queries = append(queries, databaseQuery{
 			SQL: `
 				SELECT history.character_id AS id, character.name,
 				       EXTRACT(EPOCH FROM history.start_date)::bigint AS count
@@ -270,28 +267,22 @@ func loadEntityTopLeft(
 				ORDER BY history.start_date DESC
 				LIMIT 10`,
 			Args: []any{id},
-		}
+		})
 	}
 	results, err := queryMapsConcurrent(ctx, db, queries...)
 	if err != nil {
 		return nil, err
 	}
-	keys := []string{
-		"charactersByKills", "charactersByPoints", "charactersByIsk",
-		"soloKillers", "corporationsByKills", "achievementPoints",
-		"recentMembers",
-	}
+	var pilots []map[string]any
 	for i, key := range keys {
-		output[key] = normalizeEntityTopRows(results[i])
-	}
-	for _, key := range []string{
-		"charactersByKills", "charactersByPoints", "charactersByIsk",
-		"soloKillers", "achievementPoints", "recentMembers",
-	} {
-		rows := output[key].([]map[string]any)
-		if err := attachEntityTopPalettes(ctx, db, rows, "character"); err != nil {
-			return nil, err
+		rows := normalizeEntityTopRows(results[i])
+		output[key] = rows
+		if key != "corporationsByKills" && entityTopHasIDs(rows) {
+			pilots = append(pilots, rows...)
 		}
+	}
+	if err := attachEntityTopPalettes(ctx, db, pilots, "character"); err != nil {
+		return nil, err
 	}
 	return output, nil
 }
@@ -346,6 +337,16 @@ func normalizeEntityTopRows(rows []map[string]any) []map[string]any {
 		output = append(output, item)
 	}
 	return output
+}
+
+func entityTopHasIDs(rows []map[string]any) bool {
+	for _, row := range rows {
+		id := int64OrZero(row["id"])
+		if id > 0 && id <= math.MaxInt32 {
+			return true
+		}
+	}
+	return false
 }
 
 func attachEntityTopPalettes(
@@ -441,41 +442,16 @@ func loadEntityTopRight(
 	if err != nil {
 		return nil, err
 	}
-	output["shipsUsed"], err = entityTopBreakdownRows(
-		ctx, db, data.Ships, "kills", "type",
-	)
-	if err != nil {
-		return nil, err
-	}
-	output["systems"], err = entityTopMergedBreakdownRows(
-		ctx, db, data.SystemKills, data.SystemLosses, "system",
-	)
-	if err != nil {
-		return nil, err
-	}
-	output["regions"], err = entityTopMergedBreakdownRows(
-		ctx, db, data.RegionKills, data.RegionLosses, "region",
-	)
-	if err != nil {
-		return nil, err
-	}
+	output["shipsUsed"] = entityTopBreakdownRows(data.Ships, "kills")
+	output["systems"] = entityTopMergedBreakdownRows(data.SystemKills, data.SystemLosses)
+	output["regions"] = entityTopMergedBreakdownRows(data.RegionKills, data.RegionLosses)
 	output["constellations"] = normalizeEntityTopRows(data.Constellations)
-	for _, item := range []struct {
-		Key, Metric, Kind string
-		Rows              []entityBreakdown
-	}{
-		{"killedCorporations", "kills", "corporation", data.KilledCorporations},
-		{"killedAlliances", "kills", "alliance", data.KilledAlliances},
-		{"killedByCorporations", "losses", "corporation", data.DiedCorporations},
-		{"killedByAlliances", "losses", "alliance", data.DiedAlliances},
-	} {
-		rows, err := entityTopBreakdownRows(
-			ctx, db, item.Rows, item.Metric, item.Kind,
-		)
-		if err != nil {
-			return nil, err
-		}
-		output[item.Key] = rows
+	output["killedCorporations"] = entityTopBreakdownRows(data.KilledCorporations, "kills")
+	output["killedAlliances"] = entityTopBreakdownRows(data.KilledAlliances, "kills")
+	output["killedByCorporations"] = entityTopBreakdownRows(data.DiedCorporations, "losses")
+	output["killedByAlliances"] = entityTopBreakdownRows(data.DiedAlliances, "losses")
+	if err := attachEntityTopRightNames(ctx, db, output); err != nil {
+		return nil, err
 	}
 	return output, nil
 }
@@ -573,12 +549,7 @@ func loadEntityTopRightBreakdowns(
 	return data, nil
 }
 
-func entityTopBreakdownRows(
-	ctx context.Context,
-	db Database,
-	breakdowns []entityBreakdown,
-	metric, kind string,
-) ([]map[string]any, error) {
+func entityTopBreakdownRows(breakdowns []entityBreakdown, metric string) []map[string]any {
 	rows := make([]map[string]any, 0, len(breakdowns))
 	for _, breakdown := range breakdowns {
 		count := breakdown.Kills
@@ -589,18 +560,10 @@ func entityTopBreakdownRows(
 			"id": breakdown.DimID, "count": float64(count),
 		})
 	}
-	if err := attachEntityTopNames(ctx, db, rows, kind); err != nil {
-		return nil, err
-	}
-	return rows, nil
+	return rows
 }
 
-func entityTopMergedBreakdownRows(
-	ctx context.Context,
-	db Database,
-	kills, losses []entityBreakdown,
-	kind string,
-) ([]map[string]any, error) {
+func entityTopMergedBreakdownRows(kills, losses []entityBreakdown) []map[string]any {
 	counts := map[int64]int64{}
 	for _, row := range kills {
 		counts[row.DimID] = row.Kills + row.Losses
@@ -627,90 +590,74 @@ func entityTopMergedBreakdownRows(
 	if len(rows) > 10 {
 		rows = rows[:10]
 	}
-	if err := attachEntityTopNames(ctx, db, rows, kind); err != nil {
-		return nil, err
-	}
-	return rows, nil
+	return rows
 }
 
-func attachEntityTopNames(
-	ctx context.Context,
-	db Database,
-	rows []map[string]any,
-	kind string,
-) error {
-	if len(rows) == 0 {
-		return nil
+// Keep ranking and tie selection separate from enrichment. Each selected ID
+// is looked up once per entity kind, even when it occurs in both directions.
+func attachEntityTopRightNames(ctx context.Context, db Database, output map[string]any) error {
+	const (
+		ship = iota
+		system
+		region
+		corporation
+		alliance
+		kindCount
+	)
+	sections := []struct {
+		key  string
+		kind int
+	}{
+		{"shipsUsed", ship}, {"systems", system}, {"regions", region},
+		{"killedCorporations", corporation}, {"killedByCorporations", corporation},
+		{"killedAlliances", alliance}, {"killedByAlliances", alliance},
 	}
-	idSet := map[int32]struct{}{}
-	for _, row := range rows {
-		id := int64OrZero(row["id"])
-		if id > 0 && id <= math.MaxInt32 {
-			idSet[int32(id)] = struct{}{}
+	type identity struct {
+		kind int
+		id   int64
+	}
+	wanted := map[identity]bool{}
+	var ids [kindCount][]int32
+	for _, s := range sections {
+		for _, row := range output[s.key].([]map[string]any) {
+			id := int64OrZero(row["id"])
+			key := identity{s.kind, id}
+			if id > 0 && id <= math.MaxInt32 && !wanted[key] {
+				ids[s.kind] = append(ids[s.kind], int32(id))
+				wanted[key] = true
+			}
 		}
 	}
-	ids := make([]int32, 0, len(idSet))
-	for id := range idSet {
-		ids = append(ids, id)
-	}
-	specs := map[string]struct {
-		Table, ID, Name string
-	}{
-		"type":   {"inv_types", "type_id", "name"},
-		"system": {"solar_systems", "solar_system_id", "system_name"},
-		"region": {"regions", "region_id", "name"},
-	}
-	if spec, ok := specs[kind]; ok {
-		nameRows, err := queryMaps(ctx, db, fmt.Sprintf(`
-			SELECT %s AS id, %s AS name
-			FROM %s WHERE %s = ANY($1::int[])`,
-			spec.ID, spec.Name, spec.Table, spec.ID,
-		), ids)
+	names := map[identity]map[string]any{}
+	if len(wanted) > 0 {
+		rows, err := queryMaps(ctx, db, `
+			SELECT 0 AS kind,type_id AS id,name,NULL::jsonb AS palette FROM inv_types WHERE type_id=ANY($1::int[])
+			UNION ALL SELECT 1,solar_system_id,system_name,NULL FROM solar_systems WHERE solar_system_id=ANY($2::int[])
+			UNION ALL SELECT 2,region_id,name,NULL FROM regions WHERE region_id=ANY($3::int[])
+			UNION ALL SELECT 3,corporation_id,name,palette FROM corporations WHERE corporation_id=ANY($4::int[])
+			UNION ALL SELECT 4,a.alliance_id,a.name,c.palette FROM alliances a
+				LEFT JOIN corporations c ON c.corporation_id=a.executor_corporation_id WHERE a.alliance_id=ANY($5::int[])`,
+			ids[ship], ids[system], ids[region], ids[corporation], ids[alliance])
 		if err != nil {
 			return err
 		}
-		names := map[int64]string{}
-		for _, row := range nameRows {
-			names[int64OrZero(row["id"])] = stringOrEmpty(row["name"])
-		}
 		for _, row := range rows {
-			id := int64OrZero(row["id"])
-			row["name"] = fallbackName(names[id], "Unknown", id)
-			if names[id] == "" {
-				row["name"] = "Unknown"
-			}
+			names[identity{int(int64OrZero(row["kind"])), int64OrZero(row["id"])}] = row
 		}
-		return nil
 	}
-	if err := attachEntityTopPalettes(ctx, db, rows, kind); err != nil {
-		return err
-	}
-	var table, idColumn string
-	switch kind {
-	case "corporation":
-		table, idColumn = "corporations", "corporation_id"
-	case "alliance":
-		table, idColumn = "alliances", "alliance_id"
-	default:
-		return nil
-	}
-	nameRows, err := queryMaps(ctx, db, fmt.Sprintf(`
-		SELECT %s AS id, name FROM %s
-		WHERE %s = ANY($1::int[])`,
-		idColumn, table, idColumn,
-	), ids)
-	if err != nil {
-		return err
-	}
-	names := map[int64]string{}
-	for _, row := range nameRows {
-		names[int64OrZero(row["id"])] = stringOrEmpty(row["name"])
-	}
-	for _, row := range rows {
-		if name := names[int64OrZero(row["id"])]; name != "" {
+	for _, s := range sections {
+		rows := output[s.key].([]map[string]any)
+		withPalette := (s.kind == corporation || s.kind == alliance) && entityTopHasIDs(rows)
+		for _, row := range rows {
+			n := names[identity{s.kind, int64OrZero(row["id"])}]
+			name := stringOrEmpty(n["name"])
+			if name == "" {
+				name = "Unknown"
+			}
 			row["name"] = name
-		} else {
-			row["name"] = "Unknown"
+			if withPalette {
+				row["palette"] = n["palette"]
+			}
 		}
 	}
 	return nil
@@ -818,16 +765,17 @@ func loadEntityTopRightSubDay(
 	for i, key := range keys {
 		output[key] = normalizeEntityTopRows(results[i])
 	}
-	for _, item := range []struct {
-		Key, Kind string
-	}{
-		{"killedCorporations", "corporation"},
-		{"killedAlliances", "alliance"},
-		{"killedByCorporations", "corporation"},
-		{"killedByAlliances", "alliance"},
+	for _, set := range []struct{ kind, kills, losses string }{
+		{"corporation", "killedCorporations", "killedByCorporations"}, {"alliance", "killedAlliances", "killedByAlliances"},
 	} {
-		rows := output[item.Key].([]map[string]any)
-		if err := attachEntityTopPalettes(ctx, db, rows, item.Kind); err != nil {
+		var combined []map[string]any
+		for _, key := range []string{set.kills, set.losses} {
+			rows := output[key].([]map[string]any)
+			if entityTopHasIDs(rows) {
+				combined = append(combined, rows...)
+			}
+		}
+		if err := attachEntityTopPalettes(ctx, db, combined, set.kind); err != nil {
 			return nil, err
 		}
 	}

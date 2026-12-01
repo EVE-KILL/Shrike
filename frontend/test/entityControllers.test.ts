@@ -110,6 +110,75 @@ test('corporation and war sort fragments keep existing rows on failure and retry
 test('campaign pagination checks returned kind/id/type/page',async()=>{const root = await mount('campaigns','content'),pending = pendingRequests(),original = q(root,'[data-entity-conflicts]');q<HTMLButtonElement>(root,'[data-conflict-page="2"]').click();expect(pending[0].path).toBe('/_fragments/entity/campaigns/alliance/5?page=2');pending[0].complete(new Response(component('campaigns','[data-entity-conflicts]')));await settle();expect(q(root,'[data-entity-conflicts]')).toBe(original);expect(root.textContent).toContain('Could not load campaigns')})
 test('achievement status/category filters retain cards and show source empty state',async()=>{const root = await mount('achievements','content'),card = q(root,'.achievement-card');q<HTMLButtonElement>(root,'[data-achievement-status="completed"]').click();expect(card.hidden).toBe(true);expect(q(root,'.achievement-empty').hidden).toBe(false);q<HTMLButtonElement>(root,'[data-achievement-status="all"]').click();q<HTMLButtonElement>(root,'[data-achievement-category="Combat"]').click();expect(card.hidden).toBe(false);q<HTMLButtonElement>(root,'[data-achievement-category="Combat"]').click();expect(q(root,'[data-achievement-category=""]').classList.contains('active')).toBe(true);expect(q(root,'.achievement-card')).toBe(card)})
 test('opaque kill cursors, page/limit replacement and stale identity checks use actual Go markers',async()=>{const root = await mount('kills','content'),pending = pendingRequests();q<HTMLButtonElement>(root,'[data-kill-page="2"]').click();expect(pending[0].path).toContain('after=9007199254740993');pending[0].complete(new Response(captures['kill-page']));await settle();expect(q(root,'#entity-kill-list').dataset.page).toBe('2');q<HTMLButtonElement>(root,'[data-entity-kill-limit="100"]').click();expect(pending[1].path).not.toContain('after=');pending[1].complete(new Response(captures['kill-limit']));await settle();expect(q(root,'#entity-kill-list').dataset.limit).toBe('100')})
+test('entity numbered jumps stay within a bounded offset and preserve real cursor shortcuts',async()=>{
+  const root = await mount('kills','content',root=>{
+    const list = q(root,'#entity-kill-list'),pager = q(list,'.kill-pager')
+    list.dataset.totalPages = '9815'
+    for(const n of [10,9815]) {
+      const shortcut = document.createElement('button');shortcut.dataset.killPage = String(n);shortcut.textContent = String(n);pager.append(shortcut)
+    }
+  })
+  const pending = pendingRequests()
+  const distant = q<HTMLButtonElement>(root,'[data-kill-page="9815"]')
+  expect(distant.disabled).toBe(true)
+  expect(distant.textContent).toBe('9815')
+  distant.click()
+  expect(pending).toHaveLength(0)
+  expect(q<HTMLButtonElement>(root,'[data-kill-page="10"]').disabled).toBe(true)
+  root.remove();await settle()
+  const small = await mount('kills','content',root=>{
+    const list = q(root,'#entity-kill-list'),shortcut = document.createElement('button')
+    list.dataset.totalPages = '10';shortcut.dataset.killPage = '10';q(list,'.kill-pager').append(shortcut)
+  })
+  q<HTMLButtonElement>(small,'[data-kill-page="10"]').click()
+  expect(pending[0].path).toContain('page=10')
+  expect(pending[0].path).not.toContain('after=')
+  small.remove()
+})
+
+test('a large feed crosses page 20 by cursor and can return using the prior cursor',async()=>{
+  const root = await mount('kills','content',root=>{
+    const list = q(root,'#entity-kill-list')
+    list.dataset.page = '19';list.dataset.totalPages = '9815';list.dataset.nextCursor = '9801'
+    for(const button of list.querySelectorAll<HTMLElement>('[data-kill-page="2"]')) button.dataset.killPage='20'
+  }),pending = pendingRequests()
+  function page(number:number,nextCursor:string) {
+    const body = new DOMParser().parseFromString(captures['kill-page'],'text/html'),list = q(body,'#entity-kill-list')
+    list.dataset.page = String(number);list.dataset.totalPages = '9815';list.dataset.nextCursor = nextCursor
+    list.querySelectorAll<HTMLElement>('[data-kill-page]').forEach(button=>button.dataset.killPage=button.getAttribute('aria-label')==='Previous page'?String(number-1):String(number+1))
+    return new Response(list.outerHTML)
+  }
+  q<HTMLButtonElement>(root,'[data-kill-page="20"]').click()
+  expect(pending[0].path).toContain('after=9801')
+  pending[0].complete(page(20,'9701'));await settle()
+  q<HTMLButtonElement>(root,'[data-kill-page="21"]').click()
+  expect(pending[1].path).toContain('after=9701')
+  pending[1].complete(page(21,'9601'));await settle()
+  q<HTMLButtonElement>(root,'[data-kill-page="20"]').click()
+  expect(pending[2].path).toContain('after=9801')
+})
+
+test('alliance member fragments can retain the options while changing the selected filter',async()=>{
+  const root = await mount('members','content',root=>q(root,'.entity-corp-filter-list').dataset.memberPickerVersion='fixture-version')
+  const picker = q(root,'.entity-corp-filter-list'),choice = q<HTMLButtonElement>(picker,'[data-corp-name]'),pending = pendingRequests()
+  choice.hidden = true
+  const activity = q<HTMLButtonElement>(root,'[data-member-activity="30"]')
+  activity.click()
+  expect(pending[0].path).toContain('picker=fixture-version')
+  const next = new DOMParser().parseFromString(captures['members-filter'],'text/html'),members = q(next,'[data-entity-members]')
+  members.dataset.page = '1';members.dataset.sort = 'name';members.dataset.activity = '30';members.dataset.corp = '0'
+  const slot = document.createElement('div');slot.dataset.memberRetainPicker='fixture-version'
+  q(members,'.entity-corp-filter-list').replaceWith(slot)
+  pending[0].complete(new Response(members.outerHTML));await settle()
+  expect(q(root,'.entity-corp-filter-list')).toBe(picker)
+  expect(choice.hidden).toBe(false)
+  const updated = q<HTMLButtonElement>(root,'[data-member-sort="security_status"]')
+  updated.click();members.dataset.sort='security_status';slot.dataset.memberRetainPicker='wrong'
+  pending[1].complete(new Response(members.outerHTML));await settle()
+  expect(q(root,'.entity-corp-filter-list')).toBe(picker)
+  expect(root.textContent).toContain('Could not load members')
+})
+
 test('live feed subscribes to source topics, respects role/group and coalesces refreshes',async()=>{vi.useFakeTimers();const root = await mount('kills','content'),socket = FakeSocket.instances[0],pending = pendingRequests();socket.open();expect(socket.sent).toEqual([JSON.stringify({action:'subscribe',topics:['victim.5','attacker.5']})]);q(root,'#entity-kill-list').dataset.shipGroup = '25';socket.receive({killmail_id:42,ship_group_id:25},['victim.5']);socket.receive({killmail_id:43,ship_group_id:26});await vi.advanceTimersByTimeAsync(300);expect(pending).toHaveLength(0);socket.receive({killmail_id:43,ship_group_id:25});socket.receive({killmail_id:44,ship_group_id:25});await vi.advanceTimersByTimeAsync(251);expect(pending).toHaveLength(1);expect(q(root,'.kill-live-dot').classList.contains('connected')).toBe(true);root.remove()})
 test('arrivals during a pending read retain the new-kills count until a later successful refresh',async()=>{vi.useFakeTimers();const root = await mount('kills','content'),socket = FakeSocket.instances[0],pending = pendingRequests();socket.open();socket.receive({killmail_id:42});await vi.advanceTimersByTimeAsync(251);socket.receive({killmail_id:43});expect(q(root,'.new-kills span').textContent).toBe('1');pending[0].complete(response(pending[0].path));await settle();expect(q(root,'.new-kills').hidden).toBe(false);q<HTMLButtonElement>(root,'.new-kills').click();pending[1].complete(response(pending[1].path));await settle();expect(q(root,'.new-kills').hidden).toBe(true)})
 test('live reconnect and time timers stop on hide/disconnect and resume once',async()=>{vi.useFakeTimers();const root = await mount('kills','content'),socket = FakeSocket.instances[0];socket.open();socket.disconnect();await vi.advanceTimersByTimeAsync(1001);expect(FakeSocket.instances).toHaveLength(2);hide();await vi.advanceTimersByTimeAsync(60000);expect(FakeSocket.instances).toHaveLength(2);show();expect(FakeSocket.instances).toHaveLength(3);root.remove();await settle();await vi.advanceTimersByTimeAsync(60000);expect(FakeSocket.instances).toHaveLength(3)})

@@ -910,42 +910,31 @@ func achievementRarityRank(rarity string) int {
 	}
 }
 
-func achievementCategories(rows []api.EntityAchievement) []string {
+type achievementSummary struct {
+	Points             int64
+	Completed, Percent int
+	Categories         []string
+}
+
+func summarizeAchievements(rows []api.EntityAchievement) achievementSummary {
+	var summary achievementSummary
 	seen := map[string]bool{}
-	for _, row := range rows {
-		seen[row.Category] = true
-	}
-	out := make([]string, 0, len(seen))
-	for category := range seen {
-		out = append(out, category)
-	}
-	sort.Strings(out)
-	return out
-}
-
-func achievementTotalPoints(rows []api.EntityAchievement) int64 {
-	var points int64
-	for _, row := range rows {
-		points += row.Points
-	}
-	return points
-}
-
-func achievementCompletedCount(rows []api.EntityAchievement) int {
-	var count int
-	for _, row := range rows {
+	for i := range rows {
+		row := &rows[i]
+		summary.Points += row.Points
 		if row.IsCompleted {
-			count++
+			summary.Completed++
+		}
+		if !seen[row.Category] {
+			seen[row.Category] = true
+			summary.Categories = append(summary.Categories, row.Category)
 		}
 	}
-	return count
-}
-
-func achievementPercent(rows []api.EntityAchievement) int {
-	if len(rows) == 0 {
-		return 0
+	sort.Strings(summary.Categories)
+	if len(rows) > 0 {
+		summary.Percent = int(math.Round(float64(summary.Completed) / float64(len(rows)) * 100))
 	}
-	return int(math.Round(float64(achievementCompletedCount(rows)) / float64(len(rows)) * 100))
+	return summary
 }
 
 func signedNumber(value int64) string {

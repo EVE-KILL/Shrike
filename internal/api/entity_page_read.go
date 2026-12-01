@@ -5,10 +5,10 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
-	"sort"
 	"strconv"
 	"time"
 
@@ -26,11 +26,27 @@ func (r *HomepageReader) EntityDetail(ctx context.Context, kind string, id int64
 // EntityProfile loads the header shared across tabs. Only the history tab needs
 // employment records and stint totals. Top ships belong to the public detail API.
 func (r *HomepageReader) EntityProfile(ctx context.Context, kind string, id int64, history bool) (map[string]any, error) {
-	projection := entityProfileOnly
-	if history {
-		projection = entityProfileWithHistory
+	header, err := r.entityDetail(ctx, kind, id, entityProfileOnly)
+	if err != nil || header == nil || !history || (kind != entityPageCharacter && kind != entityPageCorporation) {
+		return header, err
 	}
-	return r.entityDetail(ctx, kind, id, projection)
+	query, field := corporationHistorySQL, "allianceHistory"
+	if kind == entityPageCharacter {
+		query, field = characterHistorySQL, "corporationHistory"
+	}
+	key := fmt.Sprintf("entity-history:%s:%d", kind, id)
+	rows, err := cachedHomepage(ctx, r, key, 2*time.Minute, func(ctx context.Context) ([]map[string]any, error) {
+		return queryMaps(ctx, r.db, query, id)
+	})
+	if err != nil {
+		return nil, err
+	}
+	detail := maps.Clone(header)
+	detail[field] = nonNilEntityPageRows(rows)
+	if kind == entityPageCharacter {
+		detail["corporationHistoryQueued"] = len(rows) == 0
+	}
+	return detail, nil
 }
 
 func (r *HomepageReader) entityDetail(ctx context.Context, kind string, id int64, projection entityDetailProjection) (map[string]any, error) {
@@ -44,7 +60,7 @@ func (r *HomepageReader) entityDetail(ctx context.Context, kind string, id int64
 	if kind == entityPageAlliance || kind == entityPageFaction {
 		projection = entityFullDetail
 	}
-	key := fmt.Sprintf("entity-detail:%s:%d:%d", kind, id, projection)
+	key := fmt.Sprintf("entity-detail:v2:%s:%d:%d", kind, id, projection)
 	return cachedHomepage(ctx, r, key, 2*time.Minute, func(ctx context.Context) (map[string]any, error) {
 		value, err := loadEntityDetail(ctx, r.db, kind, id, projection)
 		if err != nil {
@@ -82,30 +98,60 @@ func (r *HomepageReader) EntityKilllist(ctx context.Context, kind string, id int
 	}
 	key := fmt.Sprintf("entity-killlist:%s:%d:%s:%d:%d:%d:%d", kind, id, role, page, limit, cursor, shipGroup)
 	return cachedHomepage(ctx, r, key, time.Minute, func(ctx context.Context) (KilllistPage, error) {
-		query := url.Values{"role": {role}, "limit": {strconv.Itoa(limit)}}
-		if page > 1 {
-			query.Set("page", strconv.Itoa(page))
+		// The first page uses the cursor order, matching the public endpoint
+		// without a page parameter. Subsequent numbered pages order by time.
+		numberedPage := page
+		if page == 1 {
+			numberedPage = 0
 		}
-		if after != nil {
-			query.Set("after", strconv.FormatInt(*after, 10))
-		}
-		if shipGroup > 0 {
-			query.Set("ship_group", strconv.FormatInt(shipGroup, 10))
-		}
-		value, err := loadEntityPageKilllist(ctx, Options{DB: r.db}, kind, id, &legacyRequest{Query: query})
+		result, err := readEntityKilllist(ctx, r.db, entityKilllistConfigs[kind], id, role, limit, cursor, numberedPage, shipGroup, false)
 		if err != nil {
 			return KilllistPage{}, err
 		}
-		encoded, err := json.Marshal(value)
-		if err != nil {
-			return KilllistPage{}, err
+		kills := make([]KilllistRow, len(result.rows))
+		for i, row := range result.rows {
+			kills[i] = entityKilllistRow(row)
 		}
-		var result KilllistPage
-		if err := json.Unmarshal(encoded, &result); err != nil {
-			return KilllistPage{}, err
-		}
-		return result, nil
+		return KilllistPage{Kills: kills, HasMore: result.hasMore, Cursor: result.cursor, TotalPages: result.totalPages}, nil
 	})
+}
+
+func entityKilllistRow(row map[string]any) KilllistRow {
+	killTime, _ := row["killmail_time"].(time.Time)
+	result := KilllistRow{
+		KillmailID:               int64OrZero(row["killmail_id"]),
+		KillmailTime:             killTime,
+		TotalValue:               float64OrZero(row["total_value"]),
+		AttackerCount:            int(int64OrZero(row["attacker_count"])),
+		IsNPC:                    boolValueOrFalse(row["is_npc"]),
+		IsSolo:                   boolValueOrFalse(row["is_solo"]),
+		ShipTypeID:               int64OrZero(row["ship_type_id"]),
+		ShipName:                 stringOrEmpty(row["ship_name"]),
+		ShipGroupID:              int64OrZero(row["ship_group_id"]),
+		ShipGroupName:            stringOrEmpty(row["ship_group_name"]),
+		VictimCharacterID:        int64OrZero(row["victim_character_id"]),
+		VictimCharacterName:      stringOrEmpty(row["victim_character_name"]),
+		VictimCorporationID:      int64OrZero(row["victim_corporation_id"]),
+		VictimCorporationName:    stringOrEmpty(row["victim_corporation_name"]),
+		VictimAllianceID:         int64OrZero(row["victim_alliance_id"]),
+		VictimAllianceName:       stringOrEmpty(row["victim_alliance_name"]),
+		FinalBlowCharacterID:     int64OrZero(row["final_blow_character_id"]),
+		FinalBlowCharacterName:   stringOrEmpty(row["final_blow_character_name"]),
+		FinalBlowCorporationID:   int64OrZero(row["final_blow_corporation_id"]),
+		FinalBlowCorporationName: stringOrEmpty(row["final_blow_corporation_name"]),
+		FinalBlowAllianceID:      int64OrZero(row["final_blow_alliance_id"]),
+		FinalBlowAllianceName:    stringOrEmpty(row["final_blow_alliance_name"]),
+		FinalBlowShipTypeID:      int64OrZero(row["final_blow_ship_type_id"]),
+		FinalBlowShipName:        stringOrEmpty(row["final_blow_ship_name"]),
+		SolarSystemID:            int64OrZero(row["solar_system_id"]),
+		SolarSystemName:          stringOrEmpty(row["solar_system_name"]),
+		RegionID:                 int64OrZero(row["region_id"]),
+		RegionName:               stringOrEmpty(row["region_name"]),
+	}
+	if value, ok := float64Value(row["solar_system_security"]); ok {
+		result.SolarSystemSecurity = &value
+	}
+	return result
 }
 
 type EntityTopCollection struct {
@@ -437,60 +483,6 @@ type EntityFactionMilitiaCorp struct {
 	Pilots int
 }
 
-func (r *HomepageReader) EntityFactionMilitiaCorps(ctx context.Context, id int64) ([]EntityFactionMilitiaCorp, error) {
-	if r == nil || r.db == nil {
-		return nil, fmt.Errorf("faction database is not configured")
-	}
-	var matchup factionWarMatchup
-	var side string
-	for _, candidate := range factionWarMatchups {
-		if int64(candidate.Side1.ID) == id {
-			matchup, side = candidate, "aggressor"
-			break
-		}
-		if int64(candidate.Side2.ID) == id {
-			matchup, side = candidate, "defender"
-			break
-		}
-	}
-	if side == "" {
-		return nil, fmt.Errorf("faction has no warzone")
-	}
-	key := fmt.Sprintf("faction-militia-corps:%d", id)
-	return cachedHomepage(ctx, r, key, 10*time.Minute, func(ctx context.Context) ([]EntityFactionMilitiaCorp, error) {
-		options := factionWarMemberOptions{Days: 30, Limit: 500, Side: side, Sort: "activity"}
-		query, args := factionWarMembersQuery(matchup, options, time.Now().UTC().Add(-30*24*time.Hour))
-		rows, err := queryMaps(ctx, r.db, query, args...)
-		if err != nil {
-			return nil, err
-		}
-		byCorp := make(map[int64]*EntityFactionMilitiaCorp)
-		for _, row := range rows {
-			corpID := factionWarInt(row, "corporation_id")
-			if corpID == 0 {
-				continue
-			}
-			corp := byCorp[corpID]
-			if corp == nil {
-				corp = &EntityFactionMilitiaCorp{ID: corpID, Name: factionWarString(row, "corp_name")}
-				byCorp[corpID] = corp
-			}
-			corp.Pilots++
-		}
-		result := make([]EntityFactionMilitiaCorp, 0, len(byCorp))
-		for _, corp := range byCorp {
-			result = append(result, *corp)
-		}
-		sort.Slice(result, func(i, j int) bool {
-			if result[i].Pilots != result[j].Pilots {
-				return result[i].Pilots > result[j].Pilots
-			}
-			return result[i].ID < result[j].ID
-		})
-		return result[:min(10, len(result))], nil
-	})
-}
-
 func (r *HomepageReader) EntityFactionOverview(ctx context.Context, id int64) (EntityFactionOverview, error) {
 	if r == nil || r.db == nil {
 		return EntityFactionOverview{}, fmt.Errorf("faction database is not configured")
@@ -630,7 +622,7 @@ func (r *HomepageReader) EntityCampaigns(ctx context.Context, kind string, id in
 		// Public campaign cards can share the established listing logic. A
 		// session-aware reader will be needed before private campaigns have parity.
 		service := &campaignService{auth: &authService{now: time.Now}, db: r.db}
-		payload, err := service.campaignListHandler()(ctx, legacy)
+		payload, err := service.campaignListHandler(false)(ctx, legacy)
 		if err != nil {
 			return EntityCampaignsData{}, err
 		}
@@ -700,24 +692,16 @@ func (r *HomepageReader) EntityAchievements(ctx context.Context, id int64) ([]En
 	if id < 1 || id > 2_147_483_647 {
 		return nil, fmt.Errorf("invalid character ID")
 	}
-	key := fmt.Sprintf("entity-achievements:%d", id)
-	return cachedHomepage(ctx, r, key, 2*time.Minute, func(ctx context.Context) ([]EntityAchievement, error) {
-		value, err := loadEntityPageAchievements(ctx, Options{DB: r.db}, entityPageCharacter, id, nil)
-		if err != nil {
-			return nil, err
-		}
-		encoded, err := json.Marshal(value)
-		if err != nil {
-			return nil, err
-		}
-		var result struct {
-			Achievements []EntityAchievement `json:"achievements"`
-		}
-		if err := json.Unmarshal(encoded, &result); err != nil {
-			return nil, err
-		}
-		return result.Achievements, nil
+	// Only the earned progress varies by character. Keep the common catalogue
+	// out of per-character cache entries and expand it on a request-owned slice.
+	key := fmt.Sprintf("entity-achievement-progress:%d", id)
+	awards, err := cachedHomepage(ctx, r, key, 2*time.Minute, func(ctx context.Context) ([]characterAward, error) {
+		return readCharacterAwards(ctx, r.db, id)
 	})
+	if err != nil {
+		return nil, err
+	}
+	return entityAchievementCatalogue(awards), nil
 }
 
 // EntityTop reads one independently selectable Top-tab slice.
@@ -814,7 +798,7 @@ func (r *HomepageReader) EntityTopLists(ctx context.Context, kind string, id int
 	key := fmt.Sprintf("entity-top-lists:%s:%d:%d", kind, id, days)
 	return cachedHomepage(ctx, r, key, 30*time.Minute, func(ctx context.Context) (EntityTopLists, error) {
 		query := url.Values{"days": {strconv.Itoa(days)}}
-		value, err := loadEntityPageTopLists(ctx, Options{DB: r.db}, kind, id, &legacyRequest{Query: query})
+		value, err := readEntityPageTopLists(ctx, Options{DB: r.db}, kind, id, &legacyRequest{Query: query}, false)
 		if err != nil {
 			return EntityTopLists{}, err
 		}

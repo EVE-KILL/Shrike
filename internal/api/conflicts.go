@@ -621,19 +621,16 @@ func conflictWarScopeConditions(
 	scope *conflictEntityScope,
 	args *[]any,
 ) []string {
-	parts := make([]string, 0, 6)
+	parts := make([]string, 0, 5)
+	var allies []string
 	if len(scope.Alliances) > 0 {
 		*args = append(*args, scope.Alliances)
 		n := len(*args)
 		parts = append(parts,
 			fmt.Sprintf("w.aggressor_alliance_id = ANY($%d::int[])", n),
 			fmt.Sprintf("w.defender_alliance_id = ANY($%d::int[])", n),
-			fmt.Sprintf(`EXISTS (
-				SELECT 1 FROM war_allies scoped_wa
-				WHERE scoped_wa.war_id = w.war_id
-				  AND scoped_wa.alliance_id = ANY($%d::int[])
-			)`, n),
 		)
+		allies = append(allies, fmt.Sprintf("wa.alliance_id = ANY($%d::int[])", n))
 	}
 	if len(scope.Corporations) > 0 {
 		*args = append(*args, scope.Corporations)
@@ -641,12 +638,13 @@ func conflictWarScopeConditions(
 		parts = append(parts,
 			fmt.Sprintf("w.aggressor_corporation_id = ANY($%d::int[])", n),
 			fmt.Sprintf("w.defender_corporation_id = ANY($%d::int[])", n),
-			fmt.Sprintf(`EXISTS (
-				SELECT 1 FROM war_allies scoped_wa
-				WHERE scoped_wa.war_id = w.war_id
-				  AND scoped_wa.corporation_id = ANY($%d::int[])
-			)`, n),
 		)
+		allies = append(allies, fmt.Sprintf("wa.corporation_id = ANY($%d::int[])", n))
+	}
+	if len(allies) > 0 {
+		// Read allied war IDs once per scope, then use the wars primary key.
+		parts = append(parts, "w.war_id = ANY(ARRAY(SELECT wa.war_id FROM war_allies wa WHERE "+
+			strings.Join(allies, " OR ")+"))")
 	}
 	return parts
 }

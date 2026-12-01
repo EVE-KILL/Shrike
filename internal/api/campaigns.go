@@ -97,7 +97,7 @@ func registerCampaignRoutes(a huma.API, opts Options) {
 		Summary:     "Campaign listing",
 		Tags:        []string{"campaigns"},
 		Security:    optionalSession,
-	}, service.campaignListHandler())
+	}, service.campaignListHandler(true))
 
 	registerLegacy(a, documentJSONBody[campaignCreateDocument](a, huma.Operation{
 		OperationID: "campaign-create",
@@ -253,7 +253,7 @@ func registerCampaignRoutes(a huma.API, opts Options) {
 	}
 }
 
-func (s *campaignService) campaignListHandler() legacyHandler {
+func (s *campaignService) campaignListHandler(includeCounts bool) legacyHandler {
 	return func(ctx context.Context, req *legacyRequest) (legacyPayload, error) {
 		principal, err := s.auth.resolvePrincipal(ctx, req)
 		if err != nil {
@@ -359,40 +359,44 @@ func (s *campaignService) campaignListHandler() legacyHandler {
 			)
 		}
 
-		countSQL := scopeCTE + fmt.Sprintf(`
-			SELECT
-				COUNT(*) FILTER (
-					WHERE c.status IN (%d, %d)
-				)::bigint AS active,
-				COUNT(*) FILTER (
-					WHERE c.status = %d
-				)::bigint AS archived,
-				COUNT(*) FILTER (
-					WHERE c.visibility = %d
-					  AND c.created_by_character_id = %s
-				)::bigint AS private
-			FROM campaigns c
-			WHERE %s`,
-			campaignengine.StatusPending,
-			campaignengine.StatusActive,
-			campaignengine.StatusArchived,
-			campaignVisibilityPrivate,
-			viewerPlaceholder,
-			where,
-		)
-		countRows, err := queryMaps(ctx, s.db, countSQL, args...)
-		if err != nil {
-			return legacyPayload{}, err
-		}
-		counts := campaignCounts(firstRow(countRows))
-		total := counts["active"]
-		switch status {
-		case "archived":
-			total = counts["archived"]
-		case "private":
-			total = counts["private"]
-		case "all":
-			total = counts["active"] + counts["archived"]
+		result := map[string]any{"page": page}
+		if includeCounts {
+			countSQL := scopeCTE + fmt.Sprintf(`
+				SELECT
+					COUNT(*) FILTER (
+						WHERE c.status IN (%d, %d)
+					)::bigint AS active,
+					COUNT(*) FILTER (
+						WHERE c.status = %d
+					)::bigint AS archived,
+					COUNT(*) FILTER (
+						WHERE c.visibility = %d
+						  AND c.created_by_character_id = %s
+					)::bigint AS private
+				FROM campaigns c
+				WHERE %s`,
+				campaignengine.StatusPending,
+				campaignengine.StatusActive,
+				campaignengine.StatusArchived,
+				campaignVisibilityPrivate,
+				viewerPlaceholder,
+				where,
+			)
+			countRows, err := queryMaps(ctx, s.db, countSQL, args...)
+			if err != nil {
+				return legacyPayload{}, err
+			}
+			counts := campaignCounts(firstRow(countRows))
+			total := counts["active"]
+			switch status {
+			case "archived":
+				total = counts["archived"]
+			case "private":
+				total = counts["private"]
+			case "all":
+				total = counts["active"] + counts["archived"]
+			}
+			result["counts"], result["total"] = counts, total
 		}
 
 		var statuses []int16
@@ -509,13 +513,8 @@ func (s *campaignService) campaignListHandler() legacyHandler {
 				row["totals"] = nil
 			}
 		}
-		return jsonPayload(map[string]any{
-			"campaigns": rows,
-			"hasMore":   hasMore,
-			"page":      page,
-			"total":     total,
-			"counts":    counts,
-		}), nil
+		result["campaigns"], result["hasMore"] = rows, hasMore
+		return jsonPayload(result), nil
 	}
 }
 

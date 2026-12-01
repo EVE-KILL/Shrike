@@ -79,14 +79,15 @@ templ entityMain(view entityPageView, title, description string) {
 }
 
 templ entityAchievements(rows []api.EntityAchievement) {
+	{{ summary := summarizeAchievements(rows) }}
 	<div class="entity-achievements">
 		<div class="achievement-summary">
 			<section>
 				@icon("trophy")
-				<strong>{ fullNumber(float64(achievementTotalPoints(rows))) }</strong><span>Total Points</span>
+				<strong>{ fullNumber(float64(summary.Points)) }</strong><span>Total Points</span>
 			</section>
-			<section><svg class="achievement-summary-icon" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="10"></circle><path d="m8 12 2 2 4-4"></path></svg><strong>{ strconv.Itoa(achievementCompletedCount(rows)) } <small>/ { strconv.Itoa(len(rows)) }</small></strong><span>Completed</span></section>
-			<section><span>Completion</span><progress max={ strconv.Itoa(len(rows)) } value={ strconv.Itoa(achievementCompletedCount(rows)) } aria-label="Achievement completion"></progress><strong>{ strconv.Itoa(achievementPercent(rows)) }%</strong></section>
+			<section><svg class="achievement-summary-icon" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="10"></circle><path d="m8 12 2 2 4-4"></path></svg><strong>{ strconv.Itoa(summary.Completed) } <small>/ { strconv.Itoa(len(rows)) }</small></strong><span>Completed</span></section>
+			<section><span>Completion</span><progress max={ strconv.Itoa(len(rows)) } value={ strconv.Itoa(summary.Completed) } aria-label="Achievement completion"></progress><strong>{ strconv.Itoa(summary.Percent) }%</strong></section>
 		</div>
 		<div class="achievement-filters">
 			<div role="group" aria-label="Achievement status">
@@ -96,13 +97,14 @@ templ entityAchievements(rows []api.EntityAchievement) {
 			</div>
 			<div role="group" aria-label="Achievement category">
 				<button type="button" class="active" data-achievement-category="">All</button>
-				for _, category := range achievementCategories(rows) {
+				for _, category := range summary.Categories {
 					<button type="button" data-achievement-category={ category }>{ category }</button>
 				}
 			</div>
 		</div>
 		<div class="achievement-grid">
 			for _, item := range rows {
+				{{ progress := achievementProgress(item) }}
 				<article class={ achievementClass(item) } data-completed={ strconv.FormatBool(item.IsCompleted) } data-progress={ strconv.FormatInt(item.CurrentCount, 10) } data-category={ item.Category } data-type={ item.Type } data-points-modifier={ item.PointsModifier }>
 					<header>
 						<div><strong>{ item.Name }</strong><p>{ item.Description }</p></div>
@@ -121,14 +123,14 @@ templ entityAchievements(rows []api.EntityAchievement) {
 							<span class="achievement-progress-icon"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="10"></circle><path d="M12 6v6l4 2"></path></svg></span>
 						}
 					</div>
-					<progress max="100" value={ strconv.FormatInt(achievementProgress(item), 10) } aria-label={ item.Name + " progress" }></progress>
+					<progress max="100" value={ strconv.FormatInt(progress, 10) } aria-label={ item.Name + " progress" }></progress>
 					<footer>
 						<span>{ fullNumber(float64(item.CurrentCount)) } / { fullNumber(float64(achievementNextThreshold(item))) }</span>
 						<span>
 							if item.IsCompleted && item.CompletedAt != "" {
 								{ entityDate(item.CompletedAt) }
 							} else {
-								{ strconv.FormatInt(achievementProgress(item), 10) }%
+								{ strconv.FormatInt(progress, 10) }%
 							}
 						</span>
 					</footer>

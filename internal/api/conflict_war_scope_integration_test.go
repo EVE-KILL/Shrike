@@ -20,6 +20,7 @@ func TestScopedWarPagesMatchFullSetBeforePagination(t *testing.T) {
 	_, err := pool.Exec(ctx, `
         INSERT INTO corporations(corporation_id,name,ticker) VALUES(101,'Known Corporation','KNOWN');
         INSERT INTO alliances(alliance_id,name,ticker) VALUES(901,'Known Alliance','KNOWN');
+        INSERT INTO characters(character_id,name,corporation_id,alliance_id) VALUES(501,'Known pilot',101,902);
         INSERT INTO users(character_id,character_name,character_owner_hash,session_id)
         VALUES(1,'Fixture owner','fixture','11111111-1111-1111-1111-111111111111');
         INSERT INTO custom_domains(subdomain,user_id,entities)
@@ -57,6 +58,8 @@ func TestScopedWarPagesMatchFullSetBeforePagination(t *testing.T) {
 		for _, scope := range []struct{ query, predicate string }{
 			{"", "TRUE"}, {"corporationId=101", corp}, {"allianceId=902", alliance(902)},
 			{"corporationId=101&allianceId=902", "(" + corp + " OR " + alliance(902) + ")"},
+			{"characterId=501", "(" + corp + " OR " + alliance(902) + ")"},
+			{"characterId=502", "FALSE"},
 		} {
 			for _, filter := range []struct{ query, predicate, order string }{
 				{"", "(w.started IS NULL OR w.started<=NOW())", "w.war_id DESC"},

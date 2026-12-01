@@ -285,6 +285,11 @@
       "sha256": "e8bbddb1756f01396a65d7cf4a3c229dbee3d9279e4ade203c4a2e4d05ef454c"
     },
     {
+      "path": "chunks/chunk-23PKK6QL.js",
+      "bytes": 750,
+      "sha256": "95e50f1b3db6260887352d98b676108b507bc422a9f2f5b114967ee9bdb44652"
+    },
+    {
       "path": "chunks/chunk-2LV337LW.js",
       "bytes": 7816,
       "sha256": "f2abc91b5b281cca5a4798614b8944bf8de3aa20420171b97a9308000c82ce27"
@@ -805,11 +810,6 @@
       "sha256": "72133df5ce1bafb03b6a6b8d742c4bae57012a92974535b5d4d662edb82806eb"
     },
     {
-      "path": "chunks/chunk-ZSUHBA3G.js",
-      "bytes": 620,
-      "sha256": "06e7f7fdea3749f9e3c7c0ebadc17c1a6ff373c518a610ed5630018df9c29e4c"
-    },
-    {
       "path": "coalition-activity.js",
       "bytes": 208,
       "sha256": "0d9a4524e11ee1c25a87572f7a6fa5d8ab4722b31afc64d05ba51d1c78511d89"
@@ -886,8 +886,8 @@
     },
     {
       "path": "entity.js",
-      "bytes": 27005,
-      "sha256": "b2dfb75ac0314baaee1ee6e8baa11b00d7d40f93055a95a77f78e20f7b29dcac"
+      "bytes": 27823,
+      "sha256": "38cb39ef842f9103b824d6a5bd5688548820918df322b937dc71faed671729a5"
     },
     {
       "path": "esi-data.js",
@@ -1207,7 +1207,7 @@
     {
       "path": "system.js",
       "bytes": 7515,
-      "sha256": "e5f854b84e9c91a95d381d46729d5c754ae879195d45344951e63eed3ff633a3"
+      "sha256": "3b155383c1a83b2fec8d3193c3fc690d957b86e1a8c2380360957881c31c1e88"
     },
     {
       "path": "toast.js",
@@ -1232,7 +1232,7 @@
     {
       "path": "universe.js",
       "bytes": 14213,
-      "sha256": "6e0f15d839872be2e7aaefb757a699bcc89088fd329035515b5444356af1f47d"
+      "sha256": "a79ab6d0a8f48407957e37595e8db76d9ba58ff8762b7b631ea73b9c5c4e4569"
     },
     {
       "path": "wallet.js",

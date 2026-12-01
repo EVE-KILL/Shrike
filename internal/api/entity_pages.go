@@ -317,7 +317,6 @@ type entityDetailProjection uint8
 
 const (
 	entityProfileOnly entityDetailProjection = iota
-	entityProfileWithHistory
 	entityFullDetail
 )
 
@@ -454,75 +453,38 @@ const characterTopShipsSQL = `
 	ORDER BY flown.kills DESC`
 
 const characterHistorySQL = `
-	SELECT h.record_id, h.corporation_id,
-	       COALESCE(c.name, 'Unknown') AS corporation_name,
-	       COALESCE(c.ticker, '???') AS corporation_ticker,
-	       h.start_date
-	FROM character_corporation_history h
-	LEFT JOIN corporations c
-	  ON c.corporation_id = h.corporation_id
-	WHERE h.character_id = $1
-	ORDER BY h.start_date DESC`
-
-const characterHistoryStatsSQL = `
 	WITH stints AS (
-		SELECT corporation_id, start_date,
-		       LEAD(start_date) OVER (ORDER BY start_date) AS end_date,
-		       ROW_NUMBER() OVER (ORDER BY start_date DESC) AS rn
+		SELECT record_id, corporation_id, start_date,
+		       LEAD(start_date) OVER (ORDER BY start_date, record_id) AS end_date
 		FROM character_corporation_history
 		WHERE character_id = $1
-	), daily AS (
-		SELECT s.rn, COALESCE(SUM(d.kills), 0) AS kills,
-		       COALESCE(SUM(d.losses), 0) AS losses
-		FROM stints s
-		LEFT JOIN stats d
-		  ON d.entity_type = 0 AND d.entity_id = $1
-		 AND d.period_type = 0
-		 AND d.period_start >= GREATEST(
-		   s.start_date::date,
-		   (CURRENT_DATE - INTERVAL '365 days')::date
-		 )
-		 AND d.period_start < COALESCE(
-		   s.end_date::date, CURRENT_DATE + INTERVAL '1 day'
-		 )
-		GROUP BY s.rn
-	), monthly AS (
-		SELECT s.rn, COALESCE(SUM(m.kills), 0) AS kills,
-		       COALESCE(SUM(m.losses), 0) AS losses
-		FROM stints s
-		LEFT JOIN stats m
-		  ON m.entity_type = 0 AND m.entity_id = $1
-		 AND m.period_type = 1
-		 AND m.period_start >= GREATEST(
-		   s.start_date::date,
-		   (CURRENT_DATE - INTERVAL '18 months')::date
-		 )
-		 AND m.period_start < LEAST(
-		   COALESCE(s.end_date::date, CURRENT_DATE + INTERVAL '1 day'),
-		   (CURRENT_DATE - INTERVAL '365 days')::date
-		 )
-		GROUP BY s.rn
-	), yearly AS (
-		SELECT s.rn, COALESCE(SUM(y.kills), 0) AS kills,
-		       COALESCE(SUM(y.losses), 0) AS losses
-		FROM stints s
-		LEFT JOIN stats y
-		  ON y.entity_type = 0 AND y.entity_id = $1
-		 AND y.period_type = 2
-		 AND y.period_start >= s.start_date::date
-		 AND y.period_start < LEAST(
-		   COALESCE(s.end_date::date, CURRENT_DATE + INTERVAL '1 day'),
-		   (CURRENT_DATE - INTERVAL '18 months')::date
-		 )
-		GROUP BY s.rn
 	)
-	SELECT d.rn,
-	       (d.kills + m.kills + y.kills)::bigint AS kills,
-	       (d.losses + m.losses + y.losses)::bigint AS losses
-	FROM daily d
-	JOIN monthly m USING (rn)
-	JOIN yearly y USING (rn)
-	ORDER BY d.rn`
+	SELECT s.corporation_id, COALESCE(c.name, 'Unknown') AS corporation_name,
+	       COALESCE(c.ticker, '???') AS corporation_ticker, s.start_date,
+	       totals.kills, totals.losses
+	FROM stints s
+	LEFT JOIN corporations c ON c.corporation_id = s.corporation_id
+	CROSS JOIN LATERAL (
+		SELECT COALESCE(SUM(activity.kills), 0)::bigint AS kills,
+		       COALESCE(SUM(activity.losses), 0)::bigint AS losses
+		FROM (
+			SELECT kills, losses FROM stats
+			WHERE entity_type = 0 AND entity_id = $1 AND period_type = 0
+			  AND period_start >= GREATEST(s.start_date::date, CURRENT_DATE - 365)
+			  AND period_start < COALESCE(s.end_date::date, CURRENT_DATE + 1)
+			UNION ALL
+			SELECT kills, losses FROM stats
+			WHERE entity_type = 0 AND entity_id = $1 AND period_type = 1
+			  AND period_start >= GREATEST(s.start_date::date, (CURRENT_DATE - INTERVAL '18 months')::date)
+			  AND period_start < LEAST(s.end_date::date, CURRENT_DATE - 365)
+			UNION ALL
+			SELECT kills, losses FROM stats
+			WHERE entity_type = 0 AND entity_id = $1 AND period_type = 2
+			  AND period_start >= s.start_date::date
+			  AND period_start < LEAST(s.end_date::date, (CURRENT_DATE - INTERVAL '18 months')::date)
+		) activity
+	) totals
+	ORDER BY s.start_date DESC, s.record_id DESC`
 
 func loadCharacterPage(
 	ctx context.Context,
@@ -556,14 +518,11 @@ func loadCharacterPage(
 		{SQL: entityPageStatsSQL, Args: []any{entityCharacter, id}},
 		{SQL: entityPageRankingSQL, Args: []any{entityCharacter, id}},
 	}
-	if projection != entityProfileOnly {
+	if projection == entityFullDetail {
 		queries = append(queries,
 			databaseQuery{SQL: characterHistorySQL, Args: []any{id}},
-			databaseQuery{SQL: characterHistoryStatsSQL, Args: []any{id}},
+			databaseQuery{SQL: characterTopShipsSQL, Args: []any{id}},
 		)
-	}
-	if projection == entityFullDetail {
-		queries = append(queries, databaseQuery{SQL: characterTopShipsSQL, Args: []any{id}})
 	}
 	results, err := queryMapsConcurrent(ctx, db, queries...)
 	if err != nil {
@@ -585,23 +544,11 @@ func loadCharacterPage(
 		"recentStats": entityRecentStats(stats),
 		"rankings":    entityPageRankings(results[2]),
 	}
-	if projection != entityProfileOnly {
+	if projection == entityFullDetail {
 		history := nonNilEntityPageRows(results[3])
-		stints := make(map[int64]map[string]any, len(results[4]))
-		for _, row := range results[4] {
-			stints[int64OrZero(row["rn"])] = row
-		}
-		for i, row := range history {
-			stint := stints[int64(i+1)]
-			row["kills"] = int64OrZero(stint["kills"])
-			row["losses"] = int64OrZero(stint["losses"])
-			delete(row, "record_id")
-		}
 		detail["corporationHistoryQueued"] = len(history) == 0
 		detail["corporationHistory"] = history
-	}
-	if projection == entityFullDetail {
-		detail["topShips"] = nonNilEntityPageRows(results[5])
+		detail["topShips"] = nonNilEntityPageRows(results[4])
 	}
 	return detail, nil
 }
@@ -814,57 +761,103 @@ func loadEntityPageAchievements(
 	id int64,
 	_ *legacyRequest,
 ) (any, error) {
-	rows, err := queryMaps(ctx, opts.DB, `
-		SELECT achievement_id,
-		       COALESCE(current_count, 0)::int AS current_count,
-		       threshold,
-		       COALESCE(completion_tiers, 0)::int AS completion_tiers,
-		       COALESCE(is_completed, false) AS is_completed,
-		       COALESCE(points, 0)::int AS points,
-		       completed_at
-		FROM entity_achievements
-		WHERE entity_id = $1
-		ORDER BY points DESC, is_completed DESC`, id)
+	awards, err := readCharacterAwards(ctx, opts.DB, id)
 	if err != nil {
 		return nil, err
 	}
-	awarded := make(map[string]map[string]any, len(rows))
-	for _, row := range rows {
-		if achievementID, ok := stringValue(row["achievement_id"]); ok {
-			awarded[achievementID] = row
-		}
+	page := entityAchievementCatalogue(awards)
+	byID := make(map[string]characterAward, len(awards))
+	for _, award := range awards {
+		byID[award.ID] = award
 	}
-
-	out := make([]map[string]any, 0, len(achievements.All))
-	for _, def := range achievements.All {
-		row := awarded[def.ID]
-		if row == nil {
-			row = map[string]any{
-				"achievement_id": def.ID, "current_count": 0,
-				"threshold": def.Threshold, "completion_tiers": 0,
-				"is_completed": false, "points": 0, "completed_at": nil,
-			}
+	type publicAward struct {
+		EntityAchievement
+		CompletionTiers int64   `json:"completion_tiers"`
+		CompletedAt     *string `json:"completed_at"`
+	}
+	out := make([]publicAward, 0, len(page))
+	for _, item := range page {
+		award := byID[item.ID]
+		var at *string
+		if award.CompletedAt != nil {
+			formatted := javascriptTimestamp(*award.CompletedAt)
+			at = &formatted
 		}
-		count, _ := int64Value(row["current_count"])
-		level := def.LevelFor(int32(count))
-		nextThreshold := int32(0)
-		levels := def.Levels()
-		if int(level) < len(levels) {
-			nextThreshold = levels[level]
-		}
-		row["name"] = def.Name
-		row["description"] = def.Description
-		row["category"] = def.Category
-		row["rarity"] = string(def.Rarity)
-		row["type"] = achievementType(def)
-		row["points_modifier"] = map[bool]string{true: "negative", false: "positive"}[def.Negative]
-		row["level"] = level
-		row["max_level"] = len(levels)
-		row["level_thresholds"] = levels
-		row["next_threshold"] = nextThreshold
-		out = append(out, row)
+		out = append(out, publicAward{EntityAchievement: item, CompletionTiers: award.Tiers, CompletedAt: at})
 	}
 	return map[string]any{"achievements": out}, nil
+}
+
+type characterAward struct {
+	ID          string     `json:"id"`
+	Count       int64      `json:"count,omitempty"`
+	Threshold   int64      `json:"threshold"`
+	Tiers       int64      `json:"tiers,omitempty"`
+	Completed   bool       `json:"completed,omitempty"`
+	Points      int64      `json:"points,omitempty"`
+	CompletedAt *time.Time `json:"at,omitempty"`
+}
+
+func readCharacterAwards(ctx context.Context, db Database, id int64) ([]characterAward, error) {
+	rows, err := db.Query(ctx, `SELECT achievement_id,COALESCE(current_count,0),threshold,COALESCE(completion_tiers,0),
+		COALESCE(is_completed,false),COALESCE(points,0),completed_at FROM entity_achievements WHERE entity_id=$1`, id)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	result := []characterAward{}
+	for rows.Next() {
+		var a characterAward
+		if err := rows.Scan(&a.ID, &a.Count, &a.Threshold, &a.Tiers, &a.Completed, &a.Points, &a.CompletedAt); err != nil {
+			return nil, err
+		}
+		result = append(result, a)
+	}
+	return result, rows.Err()
+}
+
+var achievementCatalogue, achievementIndex = func() ([]EntityAchievement, map[string]int) {
+	rows := make([]EntityAchievement, len(achievements.All))
+	index := make(map[string]int, len(rows))
+	for i, def := range achievements.All {
+		levels := make([]int64, 0, len(def.Levels()))
+		for _, limit := range def.Levels() {
+			levels = append(levels, int64(limit))
+		}
+		modifier := "positive"
+		if def.Negative {
+			modifier = "negative"
+		}
+		rows[i] = EntityAchievement{ID: def.ID, Name: def.Name, Description: def.Description, Category: def.Category, Rarity: string(def.Rarity),
+			Type: achievementType(def), PointsModifier: modifier, Threshold: int64(def.Threshold), NextThreshold: levels[0], MaxLevel: int64(len(levels)), LevelThresholds: levels}
+		index[def.ID] = i
+	}
+	return rows, index
+}()
+
+func entityAchievementCatalogue(awards []characterAward) []EntityAchievement {
+	// Each request may independently sort and filter its full catalogue.
+	rows := slices.Clone(achievementCatalogue)
+	for i := range rows {
+		rows[i].LevelThresholds = slices.Clone(rows[i].LevelThresholds)
+	}
+	for _, award := range awards {
+		i, ok := achievementIndex[award.ID]
+		if !ok {
+			continue
+		}
+		item := &rows[i]
+		item.CurrentCount, item.Threshold, item.IsCompleted, item.Points = award.Count, award.Threshold, award.Completed, award.Points
+		item.Level = int64(achievements.All[i].LevelFor(int32(award.Count)))
+		item.NextThreshold = 0
+		if item.Level < item.MaxLevel {
+			item.NextThreshold = item.LevelThresholds[item.Level]
+		}
+		if award.CompletedAt != nil {
+			item.CompletedAt = award.CompletedAt.Format(time.RFC3339Nano)
+		}
+	}
+	return rows
 }
 
 func achievementType(def achievements.Definition) string {

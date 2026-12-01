@@ -5,6 +5,7 @@ import {entityIdentity,entityNode as node} from '../shared/entity'
 import {preferredDefaultTab} from '../default-tab'
 import {readBrowserSession} from '../browser-request'
 import {searchID} from '../shared/search-model'
+import {shallowKillFeed} from '../shared/kill-paging'
 
 type Navigation = {url:URL;mode:boolean|'replace'}
 export class EntityNavigationController extends FragmentSections<'tab'> {
@@ -42,7 +43,12 @@ export class EntityNavigationController extends FragmentSections<'tab'> {
     const current = this.q<HTMLElement>('.entity-main');current.querySelector('[data-section-error="tab"]')?.remove()
     if(intent.url.href === this.displayedURL && current.dataset.entityTab === tab) {this.activate();return}
     this.navigation = intent;const {kind,id} = this.identity,params = new URLSearchParams(intent.url.searchParams),previous = current.querySelector<HTMLElement>('#entity-kill-list')
-    if(previous && ['combined','kills','losses'].includes(tab)) {params.set('limit',previous.dataset.limit ?? '50');if((params.get('ship_group') ?? '0') === previous.dataset.shipGroup && Number(previous.dataset.totalPages) > 0) params.set('page',previous.dataset.page ?? '1')}
+    if(previous && ['combined','kills','losses'].includes(tab)) {
+      params.set('limit',previous.dataset.limit ?? '50')
+      const bounded = shallowKillFeed(Number(previous.dataset.totalPages),Number(previous.dataset.limit))
+      // Only a subset of a known small feed is itself guaranteed to be small.
+      if(bounded && (tab === previous.dataset.role || previous.dataset.role === 'combined') && (params.get('ship_group') ?? '0') === previous.dataset.shipGroup) params.set('page',previous.dataset.page ?? '1')
+    }
     const query = params.toString()
     const success = await this.section('tab',{container:current,path:`/_fragments/entity/tab/${kind}/${id}/${tab}${query ? '?'+query : ''}`,selector:'.entity-main',replaceRoot:true,errorClass:'widget-error',message:'Could not load tab. Try again.',
       beforeCommit:next=>{if(next.dataset.entityKind !== kind || searchID(next.dataset.entityId) !== id || next.dataset.entityTab !== tab) throw new Error('Invalid entity tab')},

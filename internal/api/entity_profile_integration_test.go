@@ -2,6 +2,8 @@ package api
 
 import (
 	"encoding/json"
+	"net/url"
+	"reflect"
 	"testing"
 )
 
@@ -69,12 +71,60 @@ func TestEntityProfileHistoryAndPublicDetailCacheIndependently(t *testing.T) {
 	}
 }
 
+func TestEntityHistoryReusesHeaderAndAssignsTiedStintsByRecordID(t *testing.T) {
+	ctx, pool := localAPITestPool(t, "shrike_entity_history_")
+	_, err := pool.Exec(ctx, `
+		INSERT INTO characters(character_id, name) VALUES (71001, 'Pilot');
+		INSERT INTO character_corporation_history(character_id, record_id, corporation_id, start_date) VALUES
+			(71001, 1, 72001, CURRENT_DATE - INTERVAL '3 years'),
+			(71001, 2, 72002, CURRENT_DATE - 2),
+			(71001, 3, 72003, CURRENT_DATE - 2);
+		INSERT INTO stats(entity_type, entity_id, period_type, period_start, kills, losses) VALUES
+			(0, 71001, 2, (CURRENT_DATE - INTERVAL '18 months')::date - 1, 1, 1),
+			(0, 71001, 2, (CURRENT_DATE - INTERVAL '18 months')::date, 999, 999),
+			(0, 71001, 1, (CURRENT_DATE - INTERVAL '18 months')::date, 2, 2),
+			(0, 71001, 1, CURRENT_DATE - 365, 999, 999),
+			(0, 71001, 0, CURRENT_DATE - 365, 4, 4),
+			(0, 71001, 0, CURRENT_DATE - 2, 8, 8);`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	db := &dashboardCountingDB{Database: pool}
+	reader := newCachedHomepageReader(db, nil, NewResponseCache(nil, 1<<20), "history-reuse")
+	header, err := reader.EntityProfile(ctx, "character", 71001, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	before := db.count.Load()
+	detail, err := reader.EntityProfile(ctx, "character", 71001, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if calls := db.count.Load() - before; calls != 1 || header["corporationHistory"] != nil {
+		t.Fatalf("needed %d additional history queries, header history = %v", calls, header["corporationHistory"])
+	}
+	rows := detail["corporationHistory"].([]map[string]any)
+	if len(rows) != 3 {
+		t.Fatalf("expected three stints, got %v", rows)
+	}
+	for i, want := range []struct{ corp, total int64 }{{72003, 8}, {72002, 0}, {72001, 7}} {
+		row := rows[i]
+		if int64OrZero(row["corporation_id"]) != want.corp || int64OrZero(row["kills"]) != want.total ||
+			int64OrZero(row["losses"]) != want.total || row["corporation_name"] != "Unknown" {
+			t.Fatalf("unexpected employment row %d: %v", i, row)
+		}
+	}
+}
+
 func TestEntityCombinedPageEnrichesOrderedDistinctKills(t *testing.T) {
 	ctx, pool := localAPITestPool(t, "shrike_entity_killlist_")
 	_, err := pool.Exec(ctx, `
 		INSERT INTO characters(character_id, name) VALUES (71001, 'Pilot'), (71002, 'Other pilot');
-		INSERT INTO killmails(killmail_id, killmail_hash, killmail_time, victim_character_id, victim_ship_group_id, solar_system_id)
-			SELECT id, 'test', '2026-01-01'::timestamptz + (id / 3) * interval '1 minute',
+		INSERT INTO inv_market_groups(market_group_id, name) VALUES (721, 'Test Ships');
+		INSERT INTO inv_types(type_id, name, market_group_id) VALUES (587, 'Test Ship', 721);
+		INSERT INTO solar_systems(solar_system_id, system_name, security) VALUES (30000142, 'Test System', 0.91234);
+		INSERT INTO killmails(killmail_id, killmail_hash, killmail_time, victim_ship_type_id, victim_character_id, victim_ship_group_id, solar_system_id)
+			SELECT id, 'test', '2026-01-01'::timestamptz + (id / 3) * interval '1 minute', 587,
 			       CASE WHEN id % 2 = 0 THEN 71001 ELSE 71002 END, CASE WHEN id % 4 = 0 THEN 25 ELSE 26 END, 30000142
 			FROM generate_series(1, 21) id;
 		INSERT INTO killmail_attackers(killmail_id, attacker_index, character_id, final_blow, killmail_time)
@@ -85,6 +135,28 @@ func TestEntityCombinedPageEnrichesOrderedDistinctKills(t *testing.T) {
 		t.Fatal(err)
 	}
 	reader := NewHomepageReader(pool)
+	// The HTML feed must expose the same rows as the public route, while
+	// only the public route resolves the ship market hierarchy.
+	db := &dashboardCountingDB{Database: pool}
+	q := url.Values{"role": {"combined"}, "limit": {"10"}}
+	payload, err := loadEntityPageKilllist(ctx, Options{DB: db}, "character", 71001, &legacyRequest{Query: q})
+	if err != nil {
+		t.Fatal(err)
+	}
+	public := payload.(map[string]any)
+	if got := public["kills"].([]map[string]any)[0]["ship_market_path"]; got != "/market/test-ships" {
+		t.Fatalf("public ship market path = %v", got)
+	}
+	var expected KilllistPage
+	encoded, err := json.Marshal(public)
+	if err != nil || json.Unmarshal(encoded, &expected) != nil {
+		t.Fatalf("decoding public killlist: %s (%v)", encoded, err)
+	}
+	publicReads := db.count.Swap(0)
+	page, err := NewHomepageReader(db).EntityKilllist(ctx, "character", 71001, "combined", 1, 10, nil, 0)
+	if err != nil || !reflect.DeepEqual(expected, page) || publicReads != db.count.Load()+1 {
+		t.Fatalf("HTML/public killlist mismatch or unexpected query counts: %v; reads %d/%d; pages %+v/%+v", err, db.count.Load(), publicReads, page, expected)
+	}
 	for _, tc := range []struct {
 		page        int
 		after       *int64
