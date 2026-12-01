@@ -53,24 +53,31 @@ type award struct {
 
 // Process applies one killmail's achievement increments.
 func Process(ctx context.Context, pool *pgxpool.Pool, km Killmail) (int64, error) {
-	pending := collect(km)
-	if len(pending) == 0 {
+	awards := mergeAwards(collect(km))
+	if len(awards) == 0 {
 		return 0, nil
 	}
-
-	merged := mergeAwards(pending)
-	// The counters are additive. If refreshing a character total fails, roll
-	// them back too so the job can retry the entire killmail.
-	err := pgx.BeginFunc(ctx, pool, func(tx pgx.Tx) error {
-		if err := upsert(ctx, tx, merged); err != nil {
-			return err
-		}
-		return syncPoints(ctx, tx, merged)
-	})
+	err := pgx.BeginFunc(ctx, pool, func(tx pgx.Tx) error { return writeAwards(ctx, tx, awards) })
 	if err != nil {
 		return 0, err
 	}
-	return int64(len(merged)), nil
+	return int64(len(awards)), nil
+}
+
+// ProcessTx applies increments in the caller's transaction so a worker can
+// commit its River completion alongside the additive counters.
+func ProcessTx(ctx context.Context, tx pgx.Tx, km Killmail) error {
+	return writeAwards(ctx, tx, mergeAwards(collect(km)))
+}
+
+func writeAwards(ctx context.Context, tx pgx.Tx, awards []award) error {
+	if len(awards) == 0 {
+		return nil
+	}
+	if err := upsert(ctx, tx, awards); err != nil {
+		return err
+	}
+	return syncPoints(ctx, tx, awards)
 }
 
 // collect works out which achievements this killmail advances.

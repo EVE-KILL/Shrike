@@ -3,12 +3,15 @@ package workers
 import (
 	"context"
 	"errors"
-
-	"github.com/eve-kill/shrike/internal/killmail"
+	"fmt"
 
 	"github.com/eve-kill/shrike/internal/achievements"
+	"github.com/eve-kill/shrike/internal/killmail"
 	"github.com/eve-kill/shrike/internal/queue"
+	"github.com/jackc/pgx/v5"
 	"github.com/riverqueue/river"
+	"github.com/riverqueue/river/riverdriver/riverpgxv5"
+	"github.com/riverqueue/river/rivertype"
 )
 
 // AchievementsWorker awards the badges one killmail earned.
@@ -56,7 +59,7 @@ func (w *AchievementsWorker) Work(ctx context.Context, job *river.Job[queue.Achi
 		})
 	}
 
-	_, err := achievements.Process(ctx, w.Deps.Pool, achievements.Killmail{
+	km := achievements.Killmail{
 		TotalValue:          a.TotalValue,
 		SystemSecurity:      a.SystemSecurity,
 		HasSecurity:         a.HasSecurity,
@@ -69,8 +72,27 @@ func (w *AchievementsWorker) Work(ctx context.Context, job *river.Job[queue.Achi
 		VictimCorporationID: a.VictimCorporationID,
 		VictimAllianceID:    a.VictimAllianceID,
 		Attackers:           attackers,
+	}
+	return pgx.BeginFunc(ctx, w.Deps.Pool, func(tx pgx.Tx) error {
+		// JobCompleteTx can return a previously completed job. Lock and
+		// inspect its row first so overlapping executions cannot both award it.
+		var state rivertype.JobState
+		if err := tx.QueryRow(ctx, `SELECT state FROM river_job WHERE id = $1 FOR UPDATE`, job.ID).Scan(&state); err != nil {
+			return err
+		}
+		switch state {
+		case rivertype.JobStateCompleted:
+			return nil
+		case rivertype.JobStateRunning:
+			if err := achievements.ProcessTx(ctx, tx, km); err != nil {
+				return err
+			}
+			_, err := river.JobCompleteTx[*riverpgxv5.Driver](ctx, tx, job)
+			return err
+		default:
+			return fmt.Errorf("achievement job %d is %s", job.ID, state)
+		}
 	})
-	return err
 }
 
 // hydrate rebuilds the args from the stored killmail.
