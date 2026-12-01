@@ -2,6 +2,7 @@ package cli
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"sort"
@@ -1116,8 +1117,9 @@ var campaignCmd = &cobra.Command{
 }
 
 var (
-	flagDBVacuumFull  bool
-	flagDBVacuumTable string
+	flagDBVacuumFull    bool
+	flagDBVacuumReindex bool
+	flagDBVacuumTable   string
 )
 
 var dbVacuumCmd = &cobra.Command{
@@ -1128,7 +1130,9 @@ var dbVacuumCmd = &cobra.Command{
 Autovacuum's thresholds are proportional, so on a table with hundreds of
 millions of rows it waits for tens of millions of dead tuples before acting.
 This is the manual nudge for after a large delete — a purge, a backfill that was
-re-run, a stats truncate.`,
+re-run, a stats truncate. Use --reindex to rebuild indexes concurrently after
+a successful vacuum. With --table it rebuilds only that table's indexes. Without
+--table it reindexes the current database.`,
 	RunE: func(cmd *cobra.Command, _ []string) error {
 		pool, err := openPool(cmd)
 		if err != nil {
@@ -1170,10 +1174,12 @@ re-run, a stats truncate.`,
 		if flagDBVacuumFull {
 			vacuum = "VACUUM FULL ANALYZE "
 		}
+		var vacuumErr error
 		for _, t := range tables {
 			start := time.Now()
 			identifier := pgx.Identifier{t}.Sanitize()
 			if _, err := pool.Exec(cmd.Context(), vacuum+identifier); err != nil {
+				vacuumErr = errors.Join(vacuumErr, fmt.Errorf("vacuum %s: %w", t, err))
 				fmt.Printf("  %s %s %s — %v\n", ui.Warn2("✗"), ui.Command(t),
 					ui.Dim(time.Since(start).Round(time.Millisecond).String()), err)
 				continue
@@ -1182,17 +1188,24 @@ re-run, a stats truncate.`,
 				ui.Dim(time.Since(start).Round(time.Millisecond).String()))
 		}
 
-		var database string
-		if err := pool.QueryRow(cmd.Context(), `SELECT current_database()`).Scan(&database); err != nil {
-			return err
+		if vacuumErr != nil {
+			return vacuumErr
 		}
-		if _, err := pool.Exec(cmd.Context(),
-			"REINDEX DATABASE CONCURRENTLY "+pgx.Identifier{database}.Sanitize()); err != nil {
-			return fmt.Errorf("reindex database: %w", err)
+		ui.Success("Vacuum pass finished for %d tables.", len(tables))
+		if !flagDBVacuumReindex {
+			return nil
 		}
-		ui.Newline()
-		ui.Success("Vacuum pass finished for %d tables and the database was reindexed.", len(tables))
-		ui.Newline()
+		scope, name := "TABLE", flagDBVacuumTable
+		if name == "" {
+			scope = "DATABASE"
+			if err := pool.QueryRow(cmd.Context(), "SELECT current_database()").Scan(&name); err != nil {
+				return err
+			}
+		}
+		if _, err := pool.Exec(cmd.Context(), "REINDEX "+scope+" CONCURRENTLY "+pgx.Identifier{name}.Sanitize()); err != nil {
+			return fmt.Errorf("reindex %s: %w", name, err)
+		}
+		ui.Success("Finished reindexing %s.", name)
 		return nil
 	},
 }
@@ -1233,6 +1246,7 @@ func init() {
 	backfillStableFactsCmd.Flags().IntVar(&flagStableFactsChunk, "chunk-size", 100000, "Killmail-ID span per transaction")
 	backfillStableFactsCmd.Flags().IntVarP(&flagStableFactsWorkers, "workers", "w", 1, "Concurrent disjoint ID chunks")
 	backfillStableFactsCmd.Flags().BoolVar(&flagStableFactsDryRun, "dry-run", false, "Show the resolved work without changing rows")
+	dbVacuumCmd.Flags().BoolVar(&flagDBVacuumReindex, "reindex", false, "Also rebuild indexes concurrently for the selected table or database")
 	dbVacuumCmd.Flags().BoolVar(&flagDBVacuumFull, "full", false, "Run VACUUM FULL (locks tables)")
 	dbVacuumCmd.Flags().StringVarP(&flagDBVacuumTable, "table", "t", "", "Only vacuum one table")
 
