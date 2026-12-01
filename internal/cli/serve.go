@@ -15,6 +15,7 @@ import (
 	"github.com/eve-kill/shrike/internal/images"
 	"github.com/eve-kill/shrike/internal/ingress"
 	"github.com/eve-kill/shrike/internal/objectstore"
+	"github.com/eve-kill/shrike/internal/queue"
 	"github.com/eve-kill/shrike/internal/redisx"
 	"github.com/eve-kill/shrike/internal/requeststats"
 	"github.com/eve-kill/shrike/internal/telemetry"
@@ -88,6 +89,10 @@ func runSite(cmd *cobra.Command, mode siteMode, portFlag int) error {
 			return fmt.Errorf("connect API primary database: %w", err)
 		}
 		defer primaryPool.Close()
+		battleReportQueue, err := queue.New(queue.Options{Pool: primaryPool})
+		if err != nil {
+			return fmt.Errorf("configure battle report queue: %w", err)
+		}
 
 		readPool := primaryPool
 		if cfg.DatabaseReadURL != cfg.DatabaseURL {
@@ -134,7 +139,8 @@ func runSite(cmd *cobra.Command, mode siteMode, portFlag int) error {
 		opts := api.Options{
 			Version: ui.Version, Commit: ui.Commit,
 			DB: readPool, Primary: primaryPool, PrimaryPool: primaryPool,
-			Graph: graphClient, Feed: feed, Cache: sharedRedis,
+			BattleReportQueue: battleReportQueue,
+			Graph:             graphClient, Feed: feed, Cache: sharedRedis,
 			ResponseCacheBytes: cfg.APICacheBytes,
 			DomainAssets:       domainAssets,
 			Images:             imageService,
@@ -159,7 +165,7 @@ func runSite(cmd *cobra.Command, mode siteMode, portFlag int) error {
 		surfaces := map[string]http.Handler{
 			ingress.SurfaceSameOrigin: siteHandler,
 			ingress.SurfaceWS:         wsServer,
-			ingress.SurfaceFrontend:   withRequestDeadline(ctx, frontend.New(frontend.Options{Production: cfg.IsProduction(), Homepage: apiService.Homepage(), Entities: apiService.Homepage(), Universe: apiService.Homepage(), Wallet: apiService.Homepage(), Legacy: apiService.Homepage(), Rankings: apiService.Homepage(), Statistics: apiService.Homepage(), Scans: apiService.Homepage(), Coalitions: apiService.Homepage(), Wars: apiService.Homepage(), FactionWars: apiService.Homepage(), BattleGenerator: apiService.Homepage(), Killmail: apiService.Homepage(), Blog: blogReader, BlogPreviewAPI: apiService.Site(), CommentsAPI: apiService.Site(), SitemapAPI: apiService.Site(), CampaignsAPI: apiService.Site(), Sessions: apiService.Session(), AccountAPI: apiService.Site(), ConflictsAPI: apiService.Site(), FittingsAPI: apiService.Site(), RoamReports: blogReader, AdvancedSearch: apiService.Homepage()}), 30*time.Second),
+			ingress.SurfaceFrontend:   withRequestDeadline(ctx, frontend.New(frontend.Options{Production: cfg.IsProduction(), Homepage: apiService.Homepage(), Entities: apiService.Homepage(), Universe: apiService.Homepage(), Wallet: apiService.Homepage(), Legacy: apiService.Homepage(), Rankings: apiService.Homepage(), Statistics: apiService.Homepage(), Scans: apiService.Homepage(), Coalitions: apiService.Homepage(), Wars: apiService.Homepage(), FactionWars: apiService.Homepage(), BattleGenerator: apiService.Homepage(), BattleReports: apiService.Homepage(), Killmail: apiService.Homepage(), Blog: blogReader, BlogPreviewAPI: apiService.Site(), CommentsAPI: apiService.Site(), SitemapAPI: apiService.Site(), CampaignsAPI: apiService.Site(), Sessions: apiService.Session(), AccountAPI: apiService.Site(), ConflictsAPI: apiService.Site(), FittingsAPI: apiService.Site(), RoamReports: blogReader, AdvancedSearch: apiService.Homepage()}), 30*time.Second),
 		}
 
 		for name, handler := range surfaces {

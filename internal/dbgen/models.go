@@ -74,6 +74,26 @@ type Battle struct {
 	CreatedAt            pgtype.Timestamptz `json:"created_at"`
 	UpdatedAt            pgtype.Timestamptz `json:"updated_at"`
 	CreatedByCharacterID *int32             `json:"created_by_character_id"`
+	ReportPending        bool               `json:"report_pending"`
+	DetectorFingerprint  []byte             `json:"detector_fingerprint"`
+}
+
+type BattleAlias struct {
+	BattleID          int32 `json:"battle_id"`
+	CanonicalBattleID int32 `json:"canonical_battle_id"`
+}
+
+type BattleDirtyDay struct {
+	SolarSystemID int32              `json:"solar_system_id"`
+	ActivityDate  pgtype.Date        `json:"activity_date"`
+	DirtiedAt     pgtype.Timestamptz `json:"dirtied_at"`
+}
+
+type BattleReportSnapshot struct {
+	BattleID    int32  `json:"battle_id"`
+	Report      []byte `json:"report"`
+	LossSummary []byte `json:"loss_summary"`
+	LossEvents  []byte `json:"loss_events"`
 }
 
 type BattleTeam struct {
@@ -994,6 +1014,12 @@ type InvType struct {
 	VariationParentTypeID *int32   `json:"variation_parent_type_id"`
 }
 
+type KillCategoryTopSnapshot struct {
+	Kind       string             `json:"kind"`
+	PreparedAt pgtype.Timestamptz `json:"prepared_at"`
+	Boards     []byte             `json:"boards"`
+}
+
 type Killmail struct {
 	KillmailID          int32              `json:"killmail_id"`
 	KillmailTime        pgtype.Timestamptz `json:"killmail_time"`
@@ -1054,6 +1080,13 @@ type KillmailFitting struct {
 	KillTime            pgtype.Timestamptz `json:"kill_time"`
 	VictimAllianceID    *int32             `json:"victim_alliance_id"`
 	VictimCorporationID *int32             `json:"victim_corporation_id"`
+}
+
+type KillmailFleetAffiliation struct {
+	KillmailID       int32   `json:"killmail_id"`
+	Kinds            []int16 `json:"kinds"`
+	EntityIds        []int32 `json:"entity_ids"`
+	SoleCharacterIds []int32 `json:"sole_character_ids"`
 }
 
 type KillmailItem struct {

@@ -12,6 +12,7 @@ import (
 
 	"github.com/a-h/templ"
 	"github.com/eve-kill/shrike/internal/api"
+	"github.com/eve-kill/shrike/internal/battle"
 )
 
 // Options contains deployment policy, not request-derived site identity.
@@ -29,6 +30,7 @@ type Options struct {
 	Wars            WarReader
 	FactionWars     FactionWarReader
 	BattleGenerator BattleGeneratorReader
+	BattleReports   BattleReportReader
 	Blog            BlogReader
 	Killmail        KillmailReader
 	// BlogPreviewAPI is the existing authenticated API handler. The admin-only
@@ -43,6 +45,12 @@ type Options struct {
 	FittingsAPI    http.Handler
 	RoamReports    RoamReportReader
 	AdvancedSearch AdvancedSearchReader
+}
+
+type BattleReportReader interface {
+	BattleReport(ctx context.Context, id int64) (api.PreparedBattleReport, error)
+	BattleReportWithEvents(ctx context.Context, id int64) (api.PreparedBattleReport, error)
+	BattleLosses(ctx context.Context, id, killmailID int64) ([]battle.ReportLoss, error)
 }
 
 type AdvancedSearchReader interface {
@@ -128,7 +136,7 @@ type HomepageReader interface {
 	Killlist(context.Context, string, int, int) (api.KilllistPage, error)
 	KilllistFresh(context.Context, string, int, int) (api.KilllistPage, error)
 	TopKills(context.Context, string, string, int, int) ([]api.TopEntry, error)
-	TopKillsCached(context.Context, string, string, int, int) ([]api.TopEntry, bool)
+	KillCategoryTopCached(context.Context, string) map[string][]api.TopEntry
 	MostValuableKills(context.Context, string, int, int) ([]api.ValuableKill, error)
 	FilteredKills(context.Context, string, *int64, int) (api.KilllistPage, error)
 	Labels(context.Context) ([]api.LabelEntry, error)

@@ -62,6 +62,7 @@ func RegisterCrons(d *Deps) (*cron.Registry, error) {
 	register("price_compaction", d.cronPriceCompaction)
 	register("entity_snapshot", d.cronEntitySnapshot)
 	register("kills_daily_count_reconcile", d.cronKillsDailyCountReconcile)
+	register("kill_category_top", d.cronKillCategoryTop)
 	register("character_intel_rollup", d.cronCharacterIntelRollup)
 
 	// Phase 2 — event publishing.
@@ -78,6 +79,7 @@ func RegisterCrons(d *Deps) (*cron.Registry, error) {
 	// Phase 5.
 	register("sde_update", d.cronSDEUpdate)
 	register("battle_detection", d.cronBattleDetection)
+	register("battle_dirty_refresh", d.cronDirtyBattles)
 	register("graph_purge", d.cronGraphPurge)
 	register("campaign_pending", d.cronCampaignPending)
 	register("campaign_processing", d.cronCampaignProcessing)

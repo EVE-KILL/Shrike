@@ -67,6 +67,10 @@ func registerConflictBattleRoutes(a huma.API, opts Options) {
 }
 
 func conflictBattlesHandler(opts Options) legacyHandler {
+	return readConflictBattles(opts, true)
+}
+
+func readConflictBattles(opts Options, includeYears bool) legacyHandler {
 	return func(ctx context.Context, req *legacyRequest) (legacyPayload, error) {
 		page := parseConflictBoundedInt(
 			req.Query, "page", conflictDefaultPage, 1, conflictMaximumPage,
@@ -204,11 +208,11 @@ func conflictBattlesHandler(opts Options) legacyHandler {
 				return legacyPayload{}, queryErr
 			}
 			if row == nil {
-				return emptyConflictBattleList(ctx, opts.DB, domainWhere, domainArgs, page, limit)
+				return emptyConflictBattleList(ctx, opts, domainWhere, domainArgs, page, limit, includeYears)
 			}
 			resolved, ok := int64Value(row["corporation_id"])
 			if !ok || resolved <= 0 || resolved > pgInt4Max {
-				return emptyConflictBattleList(ctx, opts.DB, domainWhere, domainArgs, page, limit)
+				return emptyConflictBattleList(ctx, opts, domainWhere, domainArgs, page, limit, includeYears)
 			}
 			value := int32(resolved)
 			corporationID = &value
@@ -290,9 +294,12 @@ func conflictBattlesHandler(opts Options) legacyHandler {
 			return legacyPayload{}, err
 		}
 
-		years, err := loadConflictBattleYears(ctx, opts.DB, domainWhere, domainArgs)
-		if err != nil {
-			return legacyPayload{}, err
+		years := []map[string]any{}
+		if includeYears {
+			years, err = conflictBattleYears(ctx, opts, domainWhere, domainArgs)
+			if err != nil {
+				return legacyPayload{}, err
+			}
 		}
 		if err := attachConflictBattleListTeams(ctx, opts.DB, rows); err != nil {
 			return legacyPayload{}, err
@@ -320,19 +327,34 @@ func parseConflictOptionalPositiveInt64(
 
 func emptyConflictBattleList(
 	ctx context.Context,
-	db Database,
+	opts Options,
 	where []string,
 	args []any,
 	page, limit int,
+	includeYears bool,
 ) (legacyPayload, error) {
-	years, err := loadConflictBattleYears(ctx, db, where, args)
-	if err != nil {
-		return legacyPayload{}, err
+	years := []map[string]any{}
+	if includeYears {
+		var err error
+		years, err = conflictBattleYears(ctx, opts, where, args)
+		if err != nil {
+			return legacyPayload{}, err
+		}
 	}
 	return jsonPayload(map[string]any{
 		"battles": []map[string]any{}, "years": years,
 		"page": page, "limit": limit,
 	}), nil
+}
+
+func conflictBattleYears(ctx context.Context, opts Options, where []string, args []any) ([]map[string]any, error) {
+	if len(args) != 0 {
+		return loadConflictBattleYears(ctx, opts.DB, where, args)
+	}
+	reader := newCachedHomepageReader(opts.DB, nil, opts.responseCache, opts.Commit)
+	return cachedHomepage(ctx, reader, "battle-years", 15*time.Minute, func(ctx context.Context) ([]map[string]any, error) {
+		return loadConflictBattleYears(ctx, opts.DB, where, args)
+	})
 }
 
 func loadConflictBattleYears(
@@ -431,6 +453,7 @@ func attachConflictBattleListTeams(
 				"total_losses":        conflictInt(row, "total_losses"),
 				"total_isk_destroyed": conflictFloat(row, "total_isk_destroyed"),
 				"total_isk_lost":      conflictFloat(row, "total_isk_lost"),
+				"corp_count":          0,
 			}
 			allianceMap[battleID][teamIndex] = map[int64]*aggregate{}
 		}
@@ -438,6 +461,8 @@ func attachConflictBattleListTeams(
 		if corpID == 0 {
 			continue
 		}
+		team := teamMap[battleID][teamIndex]
+		team["corp_count"] = team["corp_count"].(int) + 1
 		allianceID, hasAlliance := int64Value(row["alliance_id"])
 		key := allianceID
 		if !hasAlliance {
@@ -496,7 +521,6 @@ func attachConflictBattleListTeams(
 				top = append(top, item)
 			}
 			team["alliance_count"] = len(allianceMap[battleID][teamIndex])
-			team["corp_count"] = countConflictBattleTeamCorps(rows, battleID, teamIndex)
 			team["top_alliances"] = top
 		}
 	}
@@ -517,26 +541,18 @@ func attachConflictBattleListTeams(
 	return nil
 }
 
-func countConflictBattleTeamCorps(
-	rows []map[string]any,
-	battleID, teamIndex int64,
-) int {
-	count := 0
-	for _, row := range rows {
-		if conflictInt(row, "battle_id") == battleID &&
-			conflictInt(row, "team_index") == teamIndex &&
-			conflictInt(row, "corporation_id") != 0 {
-			count++
-		}
-	}
-	return count
-}
-
 func battleDetailHandler(opts Options) legacyHandler {
 	return func(ctx context.Context, req *legacyRequest) (legacyPayload, error) {
 		id, err := parseConflictID(req)
 		if err != nil {
 			return legacyPayload{}, err
+		}
+		prepared, err := loadPreparedBattleReport(ctx, opts.DB, int64(id), battleReportDetail)
+		if err != nil {
+			return legacyPayload{}, err
+		}
+		if prepared.Detail != nil {
+			return legacyPayload{ContentType: "application/json", RawBody: prepared.Detail}, nil
 		}
 		window, battleRow, err := loadSavedConflictBattleWindow(ctx, opts.DB, id)
 		if err != nil {
@@ -559,8 +575,8 @@ func killmailBattleHandler(opts Options) legacyHandler {
 		if err != nil || killmailID <= 0 {
 			return legacyPayload{}, apiError(http.StatusBadRequest, "Invalid ID")
 		}
-		window, redirectID, err := detectConflictKillmailBattle(
-			ctx, opts.DB, killmailID,
+		window, redirectID, err := readKillmailBattle(
+			ctx, opts, killmailID,
 		)
 		if err != nil {
 			return legacyPayload{}, err
@@ -579,14 +595,39 @@ func killmailBattleHandler(opts Options) legacyHandler {
 	}
 }
 
+type killmailBattleResolution struct {
+	Window   *conflictBattleWindow
+	BattleID int32
+}
+
+// The detail, tabs and replay all start from the same public killmail.
+func readKillmailBattle(ctx context.Context, opts Options, killmailID int64) (*conflictBattleWindow, int32, error) {
+	reader := newCachedHomepageReader(opts.DB, nil, opts.responseCache, opts.Commit)
+	key := fmt.Sprintf("killmail-battle:%d", killmailID)
+	result, err := cachedHomepage(ctx, reader, key, 30*time.Second, func(ctx context.Context) (killmailBattleResolution, error) {
+		window, id, err := detectConflictKillmailBattle(ctx, opts.DB, killmailID)
+		return killmailBattleResolution{Window: window, BattleID: id}, err
+	})
+	return result.Window, result.BattleID, err
+}
+
 func detectConflictKillmailBattle(
 	ctx context.Context,
 	db Database,
 	killmailID int64,
 ) (*conflictBattleWindow, int32, error) {
 	seed, err := queryMap(ctx, db, `
-		SELECT killmail_id, solar_system_id, region_id, killmail_time
-		FROM killmails WHERE killmail_id = $1 LIMIT 1`,
+		SELECT seed.solar_system_id, seed.region_id, seed.killmail_time, saved.battle_id
+		FROM (
+			SELECT solar_system_id, region_id, killmail_time
+			FROM killmails WHERE killmail_id = $1 LIMIT 1
+		) seed
+		LEFT JOIN LATERAL (
+			SELECT battle_id FROM battles
+			WHERE solar_system_id = seed.solar_system_id
+			  AND start_time <= seed.killmail_time AND end_time >= seed.killmail_time
+			ORDER BY start_time DESC, battle_id DESC LIMIT 1
+		) saved ON true`,
 		killmailID,
 	)
 	if err != nil {
@@ -601,18 +642,7 @@ func detectConflictKillmailBattle(
 	if !ok {
 		return nil, 0, fmt.Errorf("killmail %d has an invalid timestamp", killmailID)
 	}
-	saved, err := queryMap(ctx, db, `
-			SELECT battle_id FROM battles
-			WHERE solar_system_id = $1
-			  AND start_time <= $2 AND end_time >= $2
-			ORDER BY start_time DESC, battle_id DESC LIMIT 1`,
-		systemID, seedTime,
-	)
-	if err != nil {
-		return nil, 0, err
-	}
-	if saved != nil {
-		id := conflictInt(saved, "battle_id")
+	if id := conflictInt(seed, "battle_id"); id != 0 {
 		return nil, int32(id), nil
 	}
 
@@ -630,12 +660,6 @@ func detectConflictKillmailBattle(
 			"Not enough kills in the area to form a battle",
 		)
 	}
-	attackers, err := loadConflictBattleAttackers(
-		ctx, db, []int32{systemID}, candidateStart, candidateEnd,
-	)
-	if err != nil {
-		return nil, 0, err
-	}
 	refined := battle.RefineBoundaries(
 		kills, conflictOnTheFlyMinimumKills, &seedTime,
 	)
@@ -648,6 +672,14 @@ func detectConflictKillmailBattle(
 	kills = conflictKillsWithin(kills, refined.Start, refined.End)
 	if len(kills) == 0 {
 		return nil, 0, apiError(http.StatusNotFound, "Battle is empty")
+	}
+	// The retained kills are ordered by time. Use their exact span so attackers
+	// from other fights in the candidate window cannot influence team assignment.
+	attackers, err := loadConflictBattleAttackers(
+		ctx, db, []int32{systemID}, kills[0].KillmailTime, kills[len(kills)-1].KillmailTime,
+	)
+	if err != nil {
+		return nil, 0, err
 	}
 	assignment := battle.AssignTeams(kills, attackers)
 	if len(assignment.CorpTeam) == 0 {
@@ -679,12 +711,15 @@ func loadSavedConflictBattleWindow(
 		           AS total_isk_destroyed,
 		       COALESCE(is_multi_party, false) AS is_multi_party,
 		       COALESCE(is_custom, false) AS is_custom
-		FROM battles WHERE battle_id = $1 LIMIT 1`,
+		FROM battles WHERE battle_id = COALESCE(
+			(SELECT canonical_battle_id FROM battle_aliases WHERE battle_id = $1), $1
+		) LIMIT 1`,
 		id,
 	)
 	if err != nil || row == nil {
 		return nil, row, err
 	}
+	id = int32(conflictInt(row, "battle_id"))
 	start, startOK := row["start_time"].(time.Time)
 	end, endOK := row["end_time"].(time.Time)
 	if !startOK || !endOK {
@@ -969,9 +1004,8 @@ func buildBattleDetail(
 	return result, nil
 }
 
-// Count the exact kills shown in the battle, not the wider candidate window
-// retained by on-the-fly detection. All attackers, including unsided/NPC
-// participants, contribute damage; missing entity IDs use the domain's zero sentinel.
+// Count the participants of the kills shown in the battle. All attackers,
+// including unsided/NPC participants, contribute damage.
 func battleParticipantCounts(kills []battle.Killmail, attackers map[int64][]battle.Attacker) map[string]any {
 	characters, corporations, alliances := map[int32]struct{}{}, map[int32]struct{}{}, map[int32]struct{}{}
 	seen := map[int64]struct{}{}

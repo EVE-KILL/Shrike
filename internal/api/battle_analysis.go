@@ -2,11 +2,11 @@ package api
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"maps"
 	"math"
 	"net/http"
-	"net/url"
 	"slices"
 	"sort"
 	"strconv"
@@ -69,19 +69,26 @@ func registerBattleAnalysisRoutes(a huma.API, opts Options) {
 
 func resolveConflictBattleWindow(
 	ctx context.Context,
-	db Database,
+	opts Options,
 	req *legacyRequest,
 	killmailMode bool,
 ) (*conflictBattleWindow, error) {
 	id, err := parseID(req.Param("id"))
-	if err != nil || id <= 0 {
+	if err != nil {
+		return nil, apiError(http.StatusBadRequest, "Invalid ID")
+	}
+	return resolveConflictBattleID(ctx, opts, id, killmailMode)
+}
+
+func resolveConflictBattleID(ctx context.Context, opts Options, id int64, killmailMode bool) (*conflictBattleWindow, error) {
+	if id <= 0 {
 		return nil, apiError(http.StatusBadRequest, "Invalid ID")
 	}
 	if !killmailMode {
 		if id > pgInt4Max {
 			return nil, apiError(http.StatusBadRequest, "Invalid ID")
 		}
-		window, _, err := loadSavedConflictBattleWindow(ctx, db, int32(id))
+		window, _, err := loadSavedConflictBattleWindow(ctx, opts.DB, int32(id))
 		if err != nil {
 			return nil, err
 		}
@@ -90,12 +97,12 @@ func resolveConflictBattleWindow(
 		}
 		return window, nil
 	}
-	window, redirectID, err := detectConflictKillmailBattle(ctx, db, id)
+	window, redirectID, err := readKillmailBattle(ctx, opts, id)
 	if err != nil {
 		return nil, err
 	}
 	if redirectID != 0 {
-		saved, _, loadErr := loadSavedConflictBattleWindow(ctx, db, redirectID)
+		saved, _, loadErr := loadSavedConflictBattleWindow(ctx, opts.DB, redirectID)
 		if loadErr != nil {
 			return nil, loadErr
 		}
@@ -109,14 +116,14 @@ func resolveConflictBattleWindow(
 
 func battleKilllistHandler(opts Options, killmailMode bool) legacyHandler {
 	return func(ctx context.Context, req *legacyRequest) (legacyPayload, error) {
+		if req.Query.Has("side") || req.Query.Has("group") || req.Query.Has("minIsk") || req.Query.Has("from") || req.Query.Has("to") {
+			return filteredBattleKilllist(ctx, opts, req, killmailMode)
+		}
 		window, err := resolveConflictBattleWindow(
-			ctx, opts.DB, req, killmailMode,
+			ctx, opts, req, killmailMode,
 		)
 		if err != nil {
 			return legacyPayload{}, err
-		}
-		if req.Query.Has("side") || req.Query.Has("group") || req.Query.Has("minIsk") || req.Query.Has("from") || req.Query.Has("to") {
-			return filteredBattleKilllist(ctx, opts, req.Query, window)
 		}
 		return loadConflictKilllist(
 			ctx, opts.DB, req.Query,
@@ -132,66 +139,44 @@ func battleKilllistHandler(opts Options, killmailMode bool) legacyHandler {
 
 // Filter the complete adjusted loss set before regular killlist pagination.
 // This keeps timeline selections and price thresholds identical across tabs.
-func filteredBattleKilllist(ctx context.Context, opts Options, query url.Values, window *conflictBattleWindow) (legacyPayload, error) {
-	values := map[string]int64{}
-	for _, key := range []string{"side", "group", "from", "to"} {
+func filteredBattleKilllist(ctx context.Context, opts Options, req *legacyRequest, killmailMode bool) (legacyPayload, error) {
+	query := req.Query
+	var filter battle.LossFilter
+	for _, field := range []struct {
+		key string
+		out **int64
+	}{{"side", &filter.Side}, {"group", &filter.Group}, {"from", &filter.From}, {"to", &filter.To}} {
+		key := field.key
 		if raw := query.Get(key); raw != "" {
 			value, err := strconv.ParseInt(raw, 10, 64)
 			if err != nil || (key == "side" && (value < -1 || value > 1)) || (key != "side" && value <= 0) {
 				return legacyPayload{}, apiError(http.StatusBadRequest, "Invalid "+key)
 			}
-			values[key] = value
+			*field.out = &value
 		}
 	}
-	minIsk := float64(0)
 	if raw := query.Get("minIsk"); raw != "" {
-		var err error
-		minIsk, err = strconv.ParseFloat(raw, 64)
-		if err != nil || minIsk < 0 || math.IsNaN(minIsk) || math.IsInf(minIsk, 0) {
+		minISK, err := strconv.ParseFloat(raw, 64)
+		if err != nil || minISK < 0 || math.IsNaN(minISK) || math.IsInf(minISK, 0) {
 			return legacyPayload{}, apiError(http.StatusBadRequest, "Invalid minIsk")
 		}
+		filter.MinISK = minISK
 	}
-	replay, err := loadBattleReplay(ctx, opts, window)
+	window, losses, victimSide, err := readBattleKilllistLosses(ctx, opts, req, killmailMode)
 	if err != nil {
 		return legacyPayload{}, err
 	}
-	rows := replay.Body.(map[string]any)["kills"].([]map[string]any)
-	ids := make([]int64, 0, len(rows))
-	prices := map[int64]float64{}
-	allianceTeams := battleAllianceTeams(window.Assignment)
-	for _, row := range rows {
-		at, ok := row["killmail_time"].(time.Time)
-		if !ok {
-			continue
+	ids := make([]int64, 0, len(losses))
+	prices := make(map[int64]float64)
+	for _, loss := range losses {
+		side := -1
+		if filter.Side != nil {
+			side = victimSide(loss)
 		}
-		if from, ok := values["from"]; ok && at.UnixMilli() < from {
-			continue
+		if filter.Matches(loss, side) {
+			ids = append(ids, loss.ID)
+			prices[loss.ID] = loss.Value
 		}
-		if to, ok := values["to"]; ok && at.UnixMilli() >= to {
-			continue
-		}
-		if group, ok := values["group"]; ok && conflictInt(row, "ship_group_id") != group {
-			continue
-		}
-		price := conflictFloat(row, "total_value")
-		if price < minIsk {
-			continue
-		}
-		if wanted, ok := values["side"]; ok {
-			side, assigned := window.Assignment.CorpTeam[int32(conflictInt(row, "victim_corporation_id"))]
-			if !assigned {
-				side, assigned = allianceTeams[int32(conflictInt(row, "victim_alliance_id"))]
-			}
-			if !assigned {
-				side = -1
-			}
-			if int64(side) != wanted {
-				continue
-			}
-		}
-		id := conflictInt(row, "killmail_id")
-		ids = append(ids, id)
-		prices[id] = price
 	}
 	result, err := loadConflictKilllist(ctx, opts.DB, query,
 		[]string{"k.solar_system_id = ANY($1::int[])", "k.killmail_time >= $2", "k.killmail_time <= $3", "k.killmail_id = ANY($4::bigint[])"},
@@ -205,11 +190,74 @@ func filteredBattleKilllist(ctx context.Context, opts Options, query url.Values,
 	return result, nil
 }
 
+func readBattleKilllistLosses(ctx context.Context, opts Options, req *legacyRequest, killmailMode bool) (*conflictBattleWindow, []battle.ReportLoss, func(battle.ReportLoss) int, error) {
+	if !killmailMode {
+		id, err := parseConflictID(req)
+		if err != nil {
+			return nil, nil, nil, err
+		}
+		prepared, err := loadPreparedBattleReport(ctx, opts.DB, int64(id), battleReportEvents)
+		if err != nil {
+			return nil, nil, nil, err
+		}
+		if prepared.Detail != nil {
+			var detail struct {
+				SystemID int32               `json:"solar_system_id"`
+				Start    time.Time           `json:"start_time"`
+				End      time.Time           `json:"end_time"`
+				Sides    []battle.ReportSide `json:"team_entities"`
+			}
+			if err := json.Unmarshal(prepared.Detail, &detail); err != nil {
+				return nil, nil, nil, err
+			}
+			window := &conflictBattleWindow{SystemIDs: []int32{detail.SystemID}, Start: detail.Start, End: detail.End}
+			return window, prepared.Events, func(loss battle.ReportLoss) int {
+				return battle.VictimSide(loss, detail.Sides)
+			}, nil
+		}
+	}
+	window, err := resolveConflictBattleWindow(ctx, opts, req, killmailMode)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	losses, err := readBattleLosses(ctx, opts, window)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	allianceTeams := battleAllianceTeams(window.Assignment)
+	return window, losses, func(loss battle.ReportLoss) int {
+		if side, assigned := window.Assignment.CorpTeam[int32(loss.CorpID)]; assigned {
+			return side
+		}
+		if side, assigned := allianceTeams[int32(loss.AllianceID)]; assigned {
+			return side
+		}
+		return -1
+	}, nil
+}
+
 // Replay uses the same system/time membership as the complete battle timeline.
 // Positions are the victim's location at destruction, not ship trajectories.
 func battleReplayHandler(opts Options, killmailMode bool) legacyHandler {
 	return func(ctx context.Context, req *legacyRequest) (legacyPayload, error) {
-		window, err := resolveConflictBattleWindow(ctx, opts.DB, req, killmailMode)
+		if !killmailMode {
+			id, err := parseConflictID(req)
+			if err != nil {
+				return legacyPayload{}, err
+			}
+			events, system, err := loadPreparedBattleEvents(ctx, opts.DB, id)
+			if err != nil {
+				return legacyPayload{}, err
+			}
+			if events != nil {
+				landmarks, err := battleSystemLandmarks(ctx, opts, system)
+				if err != nil {
+					return legacyPayload{}, err
+				}
+				return jsonPayload(map[string]any{"kills": events, "landmarks": landmarks}), nil
+			}
+		}
+		window, err := resolveConflictBattleWindow(ctx, opts, req, killmailMode)
 		if err != nil {
 			return legacyPayload{}, err
 		}
@@ -218,24 +266,107 @@ func battleReplayHandler(opts Options, killmailMode bool) legacyHandler {
 }
 
 func loadBattleReplay(ctx context.Context, opts Options, window *conflictBattleWindow) (legacyPayload, error) {
+	rows, err := loadBattleLossRows(ctx, opts, window, true)
+	if err != nil {
+		return legacyPayload{}, err
+	}
+	var landmarks []map[string]any
+	if len(window.SystemIDs) == 1 {
+		landmarks, err = battleSystemLandmarks(ctx, opts, window.SystemIDs[0])
+	} else {
+		landmarks, err = loadBattleLandmarks(ctx, opts.DB, window.SystemIDs)
+	}
+	if err != nil {
+		return legacyPayload{}, err
+	}
+	return jsonPayload(map[string]any{"kills": rows, "landmarks": landmarks}), nil
+}
+
+func battleSystemLandmarks(ctx context.Context, opts Options, system int32) ([]map[string]any, error) {
+	reader := newCachedHomepageReader(opts.DB, nil, opts.responseCache, opts.Commit)
+	return cachedHomepage(ctx, reader, fmt.Sprintf("battle-landmarks:%d", system), time.Hour, func(ctx context.Context) ([]map[string]any, error) {
+		return loadBattleLandmarks(ctx, opts.DB, []int32{system})
+	})
+}
+
+func loadBattleLandmarks(ctx context.Context, db Database, systems []int32) ([]map[string]any, error) {
+	landmarks, err := queryMaps(ctx, db, `
+            SELECT item_id AS id, item_name AS name, solar_system_id, group_id, x, y, z
+            FROM celestials
+            WHERE solar_system_id = ANY($1::int[]) AND group_id IN (6, 7, 8, 9, 10)
+              AND x IS NOT NULL AND y IS NOT NULL AND z IS NOT NULL
+            UNION ALL
+            SELECT station_id AS id, station_name AS name, solar_system_id, 15 AS group_id, x, y, z
+            FROM stations
+            WHERE solar_system_id = ANY($1::int[])
+              AND x IS NOT NULL AND y IS NOT NULL AND z IS NOT NULL
+            ORDER BY solar_system_id, group_id, id`, systems)
+	if err != nil {
+		return nil, err
+	}
+	if landmarks == nil {
+		landmarks = []map[string]any{}
+	}
+	return landmarks, nil
+}
+
+func readBattleLosses(ctx context.Context, opts Options, window *conflictBattleWindow) ([]battle.ReportLoss, error) {
+	load := func(ctx context.Context) ([]battle.ReportLoss, error) {
+		rows, err := loadBattleLossRows(ctx, opts, window, false)
+		if err != nil {
+			return nil, err
+		}
+		losses := make([]battle.ReportLoss, 0, len(rows))
+		for _, row := range rows {
+			at, ok := row["killmail_time"].(time.Time)
+			if !ok {
+				continue
+			}
+			losses = append(losses, battle.ReportLoss{
+				ID:         conflictInt(row, "killmail_id"),
+				Time:       at.Format(time.RFC3339Nano),
+				CorpID:     conflictInt(row, "victim_corporation_id"),
+				AllianceID: conflictInt(row, "victim_alliance_id"),
+				ShipID:     conflictInt(row, "ship_type_id"),
+				ShipName:   conflictString(row, "ship_name"),
+				GroupID:    conflictInt(row, "ship_group_id"),
+				GroupName:  conflictString(row, "ship_group_name"),
+				Value:      conflictFloat(row, "total_value"),
+			})
+		}
+		return losses, nil
+	}
+	if window.BattleID != 0 {
+		return load(ctx)
+	}
+	// Different seed killmails can produce the same loss window.
+	reader := newCachedHomepageReader(opts.DB, nil, opts.responseCache, opts.Commit)
+	key := fmt.Sprintf("battle-losses:%d:%d:%d", window.SystemID, window.Start.UnixNano(), window.End.UnixNano())
+	return cachedHomepage(ctx, reader, key, 30*time.Second, load)
+}
+
+func loadBattleLossRows(ctx context.Context, opts Options, window *conflictBattleWindow, spatial bool) ([]map[string]any, error) {
+	replayColumns, replayJoins := "", ""
+	if spatial {
+		replayColumns = `k.solar_system_id, system.system_name AS solar_system_name,
+			k.position_x, k.position_y, k.position_z, k.victim_character_id, character.name AS victim_character_name,`
+		replayJoins = `LEFT JOIN solar_systems system ON system.solar_system_id = k.solar_system_id
+			LEFT JOIN characters character ON character.character_id = k.victim_character_id`
+	}
 	rows, err := queryMaps(ctx, opts.DB, `
-            SELECT k.killmail_id, k.killmail_time, k.solar_system_id,
-                   system.system_name AS solar_system_name,
-                   k.position_x, k.position_y, k.position_z,
-                   k.victim_character_id, character.name AS victim_character_name,
+            SELECT k.killmail_id, k.killmail_time, `+replayColumns+`
                    k.victim_corporation_id, k.victim_alliance_id,
                    k.victim_ship_type_id AS ship_type_id, ship.name AS ship_name, ship.group_id AS ship_group_id, ship_group.name AS ship_group_name,
                    COALESCE(k.total_value, 0)::double precision AS total_value
             FROM killmails k
-            LEFT JOIN solar_systems system ON system.solar_system_id = k.solar_system_id
-            LEFT JOIN characters character ON character.character_id = k.victim_character_id
+            `+replayJoins+`
             LEFT JOIN inv_types ship ON ship.type_id = k.victim_ship_type_id
             LEFT JOIN inv_groups ship_group ON ship_group.group_id = ship.group_id
             WHERE k.solar_system_id = ANY($1::int[])
               AND k.killmail_time >= $2 AND k.killmail_time <= $3
             ORDER BY k.killmail_time, k.killmail_id`, window.SystemIDs, window.Start, window.End)
 	if err != nil {
-		return legacyPayload{}, err
+		return nil, err
 	}
 	// Saved reports apply configured historical ship-price adjustments.
 	// Use the same values in every loss explorer and in replay totals.
@@ -246,7 +377,7 @@ func loadBattleReplay(ctx context.Context, opts Options, window *conflictBattleW
 		}
 		deltas, priceErr := loadConflictPriceDeltas(ctx, opts.DB, typeIDs, window.End)
 		if priceErr != nil {
-			return legacyPayload{}, priceErr
+			return nil, priceErr
 		}
 		for _, row := range rows {
 			row["total_value"] = conflictFloat(row, "total_value") + deltas[int32(conflictInt(row, "ship_type_id"))]
@@ -255,30 +386,13 @@ func loadBattleReplay(ctx context.Context, opts Options, window *conflictBattleW
 	if rows == nil {
 		rows = []map[string]any{}
 	}
-	landmarks, err := queryMaps(ctx, opts.DB, `
-            SELECT item_id AS id, item_name AS name, solar_system_id, group_id, x, y, z
-            FROM celestials
-            WHERE solar_system_id = ANY($1::int[]) AND group_id IN (6, 7, 8, 9, 10)
-              AND x IS NOT NULL AND y IS NOT NULL AND z IS NOT NULL
-            UNION ALL
-            SELECT station_id AS id, station_name AS name, solar_system_id, 15 AS group_id, x, y, z
-            FROM stations
-            WHERE solar_system_id = ANY($1::int[])
-              AND x IS NOT NULL AND y IS NOT NULL AND z IS NOT NULL
-            ORDER BY solar_system_id, group_id, id`, window.SystemIDs)
-	if err != nil {
-		return legacyPayload{}, err
-	}
-	if landmarks == nil {
-		landmarks = []map[string]any{}
-	}
-	return jsonPayload(map[string]any{"kills": rows, "landmarks": landmarks}), nil
+	return rows, nil
 }
 
 func battleTimelineHandler(opts Options, killmailMode bool) legacyHandler {
 	return func(ctx context.Context, req *legacyRequest) (legacyPayload, error) {
 		window, err := resolveConflictBattleWindow(
-			ctx, opts.DB, req, killmailMode,
+			ctx, opts, req, killmailMode,
 		)
 		if err != nil {
 			return legacyPayload{}, err
@@ -309,7 +423,7 @@ func battleMostValuableHandler(
 ) legacyHandler {
 	return func(ctx context.Context, req *legacyRequest) (legacyPayload, error) {
 		window, err := resolveConflictBattleWindow(
-			ctx, opts.DB, req, killmailMode,
+			ctx, opts, req, killmailMode,
 		)
 		if err != nil {
 			return legacyPayload{}, err
@@ -505,7 +619,7 @@ func battleCompositionHandler(
 ) legacyHandler {
 	return func(ctx context.Context, req *legacyRequest) (legacyPayload, error) {
 		window, err := resolveConflictBattleWindow(
-			ctx, opts.DB, req, killmailMode,
+			ctx, opts, req, killmailMode,
 		)
 		if err != nil {
 			return legacyPayload{}, err
@@ -749,7 +863,7 @@ func aggregateBattleComposition(
 func battleIntelHandler(opts Options, killmailMode bool) legacyHandler {
 	return func(ctx context.Context, req *legacyRequest) (legacyPayload, error) {
 		window, err := resolveConflictBattleWindow(
-			ctx, opts.DB, req, killmailMode,
+			ctx, opts, req, killmailMode,
 		)
 		if err != nil {
 			return legacyPayload{}, err

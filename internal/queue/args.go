@@ -177,11 +177,28 @@ func (CharacterIntelRollupArgs) Kind() string { return "character_intel_rollup" 
 // Both bounds are in the uniqueness key: two windows are the same job only when
 // they cover the same span, and the hourly and daily scans deliberately overlap.
 type BattleDetectionArgs struct {
-	From time.Time `json:"from" river:"unique"`
-	To   time.Time `json:"to" river:"unique"`
+	From     time.Time `json:"from" river:"unique"`
+	To       time.Time `json:"to" river:"unique"`
+	SystemID int32     `json:"system_id,omitempty" river:"unique"`
 }
 
 func (BattleDetectionArgs) Kind() string { return "battle_detection" }
+
+const BattleReportBatchSize = 48
+
+// BattleReportArgs refreshes a single report or a bounded archive range.
+type BattleReportArgs struct {
+	FirstID int64 `json:"first_id"`
+	LastID  int64 `json:"last_id"`
+}
+
+func (BattleReportArgs) Kind() string { return "battle_report" }
+
+type KillCategoryTopArgs struct {
+	Category string `json:"category" river:"unique"`
+}
+
+func (KillCategoryTopArgs) Kind() string { return "kill_category_top_refresh" }
 
 // FitExtractArgs records the fit a killmail's victim was flying.
 //

@@ -11,6 +11,7 @@ import (
 
 	"github.com/danielgtaylor/huma/v2"
 	"github.com/eve-kill/shrike/internal/battle"
+	"github.com/eve-kill/shrike/internal/queue"
 	"github.com/jackc/pgx/v5"
 )
 
@@ -558,7 +559,8 @@ func battleGeneratorSaveHandler(opts Options) legacyHandler {
 				    start_time = $4, end_time = $5,
 				    duration_minutes = $6, kill_count = $7,
 				    total_isk_destroyed = $8, is_multi_party = $9,
-				    updated_at = NOW()
+				    updated_at = clock_timestamp(), report_pending = true,
+				    detector_fingerprint = NULL
 				WHERE battle_id = $1`,
 				battleID, body.SolarSystemID, body.RegionID,
 				start, end, body.DurationMinutes, body.KillCount,
@@ -586,6 +588,9 @@ func battleGeneratorSaveHandler(opts Options) legacyHandler {
 		}
 		if err := writeConflictBattleTeams(ctx, tx, battleID, body.Teams); err != nil {
 			return legacyPayload{}, err
+		}
+		if err := queue.EnqueueBattleReportsTx(ctx, tx, opts.BattleReportQueue, []int64{int64(battleID)}); err != nil {
+			return legacyPayload{}, fmt.Errorf("queue battle report: %w", err)
 		}
 		if err := tx.Commit(ctx); err != nil {
 			return legacyPayload{}, err
