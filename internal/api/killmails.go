@@ -642,13 +642,7 @@ func loadKillmailDetail(
 		       t.group_id, g.category_id, i.flag_id,
 		       f.flag_name, COALESCE(i.quantity_dropped, 0) AS quantity_dropped,
 		       COALESCE(i.quantity_destroyed, 0) AS quantity_destroyed,
-		       COALESCE(i.singleton, 0) AS singleton, i.parent_index,
-		       EXISTS (
-		           SELECT 1 FROM killmail_items child
-		           WHERE child.killmail_id = i.killmail_id
-		             AND child.parent_index = i.item_index
-		             AND child.parent_index <> 0
-		       ) AS is_container
+		       COALESCE(i.singleton, 0) AS singleton, i.parent_index
 		FROM killmail_items i
 		LEFT JOIN inv_types t ON t.type_id = i.type_id
 		LEFT JOIN inv_groups g ON g.group_id = t.group_id
@@ -661,7 +655,13 @@ func loadKillmailDetail(
 
 	typeValues := make([]any, 0, 1+len(items))
 	typeValues = append(typeValues, killmail["victim_ship_type_id"])
+	// All items for this kill are already in memory. Zero is the legacy
+	// parent sentinel and must not flag the item at index zero as a container.
+	containerIndexes := make(map[int64]bool)
 	for _, item := range items {
+		if parent, ok := int64Value(item["parent_index"]); ok && parent != 0 {
+			containerIndexes[parent] = true
+		}
 		typeValues = append(typeValues, item["type_id"])
 	}
 	typeIDs := int32Slice(typeValues...)
@@ -672,6 +672,7 @@ func loadKillmailDetail(
 
 	itemOutput := make([]map[string]any, 0, len(items))
 	for _, item := range items {
+		index, _ := int64Value(item["item_index"])
 		typeID, _ := int64Value(item["type_id"])
 		flagID, _ := int64Value(item["flag_id"])
 		dropped, _ := int64Value(item["quantity_dropped"])
@@ -693,7 +694,7 @@ func loadKillmailDetail(
 			"quantity_destroyed": item["quantity_destroyed"],
 			"singleton":          item["singleton"],
 			"parent_index":       item["parent_index"],
-			"is_container":       item["is_container"],
+			"is_container":       containerIndexes[index],
 			"slot":               slot,
 			"price":              price,
 			"total_value":        price * float64(dropped+destroyed),

@@ -26,3 +26,28 @@ func TestKillmailAttackerCategoryDistinguishesCorporationOwnedModules(t *testing
 		t.Fatalf("attacker categories or ordering lost: %+v", data.Attackers)
 	}
 }
+
+func TestKillmailContainerFlagsFromItemHierarchy(t *testing.T) {
+	ctx, pool := localAPITestPool(t, "shrike_killmail_items_")
+	_, err := pool.Exec(ctx, `INSERT INTO killmails(killmail_id,killmail_hash,killmail_time,solar_system_id)
+		VALUES(200000098,'cargo',now(),30000142);
+		INSERT INTO killmail_items(killmail_id,item_index,type_id,flag_id,parent_index) VALUES
+		(200000098,0,34,5,NULL), (200000098,1,34,5,0), (200000098,2,34,5,NULL),
+		(200000098,3,34,5,2), (200000098,4,34,5,3), (200000098,5,34,5,2)`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	data, found, err := NewHomepageReader(&campaignCreatorTestDB{pool}).KillmailPage(ctx, 200000098)
+	if err != nil || !found {
+		t.Fatalf("read killmail: found=%v err=%v", found, err)
+	}
+	want := []bool{false, false, true, true, false, false}
+	if len(data.Items) != len(want) {
+		t.Fatalf("got %d items, want %d", len(data.Items), len(want))
+	}
+	for i, item := range data.Items {
+		if item.ItemIndex != i || item.IsContainer != want[i] {
+			t.Errorf("item %d: index=%d container=%v, want %v", i, item.ItemIndex, item.IsContainer, want[i])
+		}
+	}
+}

@@ -31,23 +31,24 @@ type killItemGroup struct {
 }
 
 type killWheelSlot struct {
-	Group string
-	Index int
-	Item  *api.KillmailItem
-	Ammo  *api.KillmailItem
+	Group    string
+	Position string
+	Item     *api.KillmailItem
+	Ammo     *api.KillmailItem
 }
 
 type killDetailView struct {
-	Data        api.KillmailPageData
-	Groups      []killItemGroup
-	Wheel       []killWheelSlot
-	FinalBlow   *api.KillmailAttacker
-	TopDamage   *api.KillmailAttacker
-	FittedValue float64
-	OtherValue  float64
-	Tools       []killToolGroup
-	Accent      string
-	BorderStyle string
+	Data          api.KillmailPageData
+	Groups        []killItemGroup
+	Wheel         []killWheelSlot
+	HasSubsystems bool
+	FinalBlow     *api.KillmailAttacker
+	TopDamage     *api.KillmailAttacker
+	FittedValue   float64
+	OtherValue    float64
+	Tools         []killToolGroup
+	Accent        string
+	BorderStyle   string
 }
 
 type killToolLink struct{ Label, Description, URL string }
@@ -162,6 +163,7 @@ func killBuildView(data api.KillmailPageData) killDetailView {
 		view.Groups = append(view.Groups, group)
 	}
 	view.Wheel = killWheelSlots(data.Items)
+	view.HasSubsystems = killHasSubslots(view.Wheel)
 	view.Tools = killToolGroups(view)
 	var palette api.TopPalette
 	if len(data.Victim.CorporationPalette) > 0 && json.Unmarshal(data.Victim.CorporationPalette, &palette) == nil {
@@ -324,7 +326,7 @@ var wheelSlots, wheelSlotByFlag = func() ([]killWheelSlot, map[int]int) {
 	for _, group := range groups {
 		for index := range group.count {
 			byFlag[group.first+index] = len(slots)
-			slots = append(slots, killWheelSlot{Group: group.name, Index: index})
+			slots = append(slots, killWheelSlot{Group: group.name, Position: killWheelPosition(group.name, index)})
 		}
 	}
 	return slots, byFlag

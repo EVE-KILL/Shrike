@@ -295,10 +295,10 @@ templ killWheel(view killDetailView) {
 				></i>
 			}
 			for _,slot:=range view.Wheel {
-				if slot.Group!="sub" || killHasSubslots(view.Wheel) {
+				if slot.Group!="sub" || view.HasSubsystems {
 					<div
 						class={ "kill-wheel-slot " + slot.Group }
-						style={ killWheelPosition(slot.Group, slot.Index) }
+						style={ slot.Position }
 					>
 						if slot.Item!=nil {
 							<div class="kill-wheel-module" data-kill-wheel-module data-name={ slot.Item.TypeName } data-ammo={ killWheelAmmoName(slot) } data-dropped={ strconv.FormatInt(slot.Item.QuantityDropped, 10) } data-destroyed={ strconv.FormatInt(slot.Item.QuantityDestroyed, 10) }>
