@@ -118,19 +118,22 @@ func loadMatchupWins(
 	loserID, winnerID int64,
 	cutoff time.Time,
 ) (int64, error) {
+	// Give the attacker index the exact recent loss IDs. A semi-join can
+	// otherwise scan the winning hull's entire attacker history.
 	row, err := queryMap(ctx, db, `
-		SELECT COUNT(*)::bigint AS wins
-		FROM killmails killmail
-		WHERE killmail.is_solo IS TRUE
-		  AND killmail.killmail_time >= $3
-		  AND killmail.victim_ship_type_id = $1
+		SELECT COUNT(DISTINCT attacker.killmail_id)::bigint AS wins
+		FROM killmail_attackers attacker
+		WHERE attacker.ship_type_id = $2 AND attacker.character_id IS NOT NULL
+		  -- Skip collecting losses when this hull has never recorded a player attack.
 		  AND EXISTS (
-			  SELECT 1
-			  FROM killmail_attackers attacker
-			  WHERE attacker.killmail_id = killmail.killmail_id
-			    AND attacker.character_id IS NOT NULL
-			    AND attacker.ship_type_id = $2
-		  )`,
+			  SELECT 1 FROM killmail_attackers
+			  WHERE ship_type_id = $2 AND character_id IS NOT NULL
+		  )
+		  AND attacker.killmail_id = ANY(ARRAY(
+			  SELECT killmail_id FROM killmails
+			  WHERE victim_ship_type_id = $1 AND is_solo IS TRUE
+			    AND killmail_time >= $3
+		  ))`,
 		loserID, winnerID, cutoff,
 	)
 	if err != nil {
@@ -147,23 +150,25 @@ func loadMatchupFitFamilies(
 	cutoff time.Time,
 ) ([]map[string]any, error) {
 	return queryMaps(ctx, db, `
-		WITH fit_uses AS (
+		WITH recent_fits AS MATERIALIZED (
+			SELECT killmail_id, fit_hash, kill_time
+			FROM killmail_fittings
+			WHERE ship_type_id = $1 AND kill_time >= $3
+		), fit_uses AS (
 			SELECT killmail_fit.fit_hash, fitting.family_hash,
 			       COUNT(*)::int AS uses,
 			       MAX(killmail_fit.kill_time) AS last_used
-			FROM killmail_fittings killmail_fit
+			FROM recent_fits killmail_fit
 			JOIN fittings fitting
 			  ON fitting.fit_hash = killmail_fit.fit_hash
-			WHERE killmail_fit.ship_type_id = $1
-			  AND killmail_fit.kill_time >= $3
-			  AND EXISTS (
+			WHERE EXISTS (
 				  SELECT 1 FROM killmails killmail
 				  WHERE killmail.killmail_id = killmail_fit.killmail_id
 				    AND killmail.is_solo IS TRUE
 			  )
-			  AND EXISTS (
-				  SELECT 1 FROM killmail_attackers attacker
-				  WHERE attacker.killmail_id = killmail_fit.killmail_id
+			  AND killmail_fit.killmail_id IN (
+				  SELECT attacker.killmail_id FROM killmail_attackers attacker
+				  WHERE attacker.killmail_id = ANY(ARRAY(SELECT killmail_id FROM recent_fits))
 				    AND attacker.character_id IS NOT NULL
 				    AND attacker.ship_type_id = $2
 			  )
