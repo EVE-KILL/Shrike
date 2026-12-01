@@ -17,7 +17,7 @@ func TestAssetVersioningPreservesAPIAndExternalURLs(t *testing.T) {
 	// Exercise the actual embedded controller, so a future cache rewrite cannot
 	// silently redirect image removal to a nonexistent API endpoint again.
 	var modules strings.Builder
-	for name, asset := range manifest.files {
+	for name, asset := range loadAssets().files {
 		if strings.HasSuffix(name, ".js") {
 			modules.Write(asset.data)
 		}
@@ -26,7 +26,7 @@ func TestAssetVersioningPreservesAPIAndExternalURLs(t *testing.T) {
 	if !regexp.MustCompile(`/api/user/domains/\$\{[^}]+\}/assets/\$\{[^}]+\}`).MatchString(controller) {
 		t.Fatal("domain image removal API was rewritten as a static asset")
 	}
-	if !strings.Contains(controller, "/assets/"+manifest.revision+"/icons.svg") {
+	if !strings.Contains(controller, "/assets/"+loadAssets().revision+"/icons.svg") {
 		t.Fatal("domain editor sprite is missing its immutable asset revision")
 	}
 }

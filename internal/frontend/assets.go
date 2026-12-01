@@ -12,6 +12,7 @@ import (
 	"path"
 	"regexp"
 	"strings"
+	"sync"
 	"time"
 
 	dogmaassets "github.com/eve-kill/shrike/frontend/dogma"
@@ -27,19 +28,23 @@ type asset struct {
 }
 
 type assetManifest struct {
-	revision string
-	files    map[string]asset
+	revision    string
+	files       map[string]asset
+	commonIcons map[string]bool
 }
 
 // One revision covers the complete asset tree. CSS and JS references get the
 // same revision, so a cached stylesheet never points at a different build.
-var manifest = buildAssets()
+var loadAssets = sync.OnceValue(buildAssets)
 
 // Match the start of a URL in CSS/JS, rather than a path segment inside an
 // API URL such as /api/user/domains/1/assets/4 or a third-party URL.
 var localAssetReference = regexp.MustCompile("([\"'`(]|^)/assets/")
 
 func versionAssetReferences(data []byte, revision string) []byte {
+	if !bytes.Contains(data, []byte("/assets/")) {
+		return data
+	}
 	return localAssetReference.ReplaceAll(data, []byte("${1}/assets/"+revision+"/"))
 }
 
@@ -109,7 +114,7 @@ func buildAssets() assetManifest {
 	if err != nil {
 		panic(err)
 	}
-	result := assetManifest{revision: fmt.Sprintf("%x", hash.Sum(nil))[:16], files: files}
+	result := assetManifest{revision: fmt.Sprintf("%x", hash.Sum(nil))[:16], files: files, commonIcons: spriteIconNames(files["icons.svg"].data)}
 	for name, file := range files {
 		switch path.Ext(name) {
 		case ".css", ".js":
@@ -127,11 +132,12 @@ func buildAssets() assetManifest {
 
 func assetURL(name string) string {
 	name = strings.TrimPrefix(name, "/assets/")
-	return "/assets/" + manifest.revision + "/" + name
+	return "/assets/" + loadAssets().revision + "/" + name
 }
 
 func serveAsset(w http.ResponseWriter, r *http.Request) {
 	name := strings.TrimPrefix(r.URL.Path, "/assets/")
+	manifest := loadAssets()
 	versioned := strings.HasPrefix(name, manifest.revision+"/")
 	if versioned {
 		name = strings.TrimPrefix(name, manifest.revision+"/")

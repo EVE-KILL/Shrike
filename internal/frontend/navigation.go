@@ -70,7 +70,8 @@ var information = []navLink{
 
 func iconURL(name string) string {
 	name = strings.TrimPrefix(name, "lucide:")
-	if !commonIconNames[name] {
+	manifest := loadAssets()
+	if !manifest.commonIcons[name] {
 		if _, ok := manifest.files["lucide/"+name+".svg"]; ok {
 			return assetURL("lucide/"+name+".svg") + "#icon"
 		}

@@ -196,6 +196,8 @@ type staticPage struct {
 
 // New builds the page handler. Ingress owns API, auth, images and WebSockets.
 func New(options Options) http.Handler {
+	// Prepare browser assets before serving traffic. Worker and CLI processes skip this work.
+	loadAssets()
 	homeMeta := Metadata{Title: "Home", CanonicalPath: "/"}
 	if options.Homepage != nil {
 		homeMeta.Indexable = true

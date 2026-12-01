@@ -174,7 +174,7 @@ func TestVersionedAssetsAndConditionalRequests(t *testing.T) {
 		if strings.HasSuffix(name, ".css") || strings.HasSuffix(name, ".js") {
 			re := regexp.MustCompile(`/assets/([^/'"\s]+)`)
 			for _, match := range re.FindAllStringSubmatch(w.Body.String(), -1) {
-				if match[1] != manifest.revision {
+				if match[1] != loadAssets().revision {
 					t.Errorf("unversioned nested URL: %s", match[0])
 				}
 			}

@@ -22,7 +22,7 @@ func TestConfigurableLucideIconsUseSmallImmutableAssetsAndKeepSharedSprite(t *te
 	if w.Body.Len() > 4096 {
 		t.Fatal("individual icon downloaded a whole collection")
 	}
-	for _, path := range []string{"/assets/" + manifest.revision + "/lucide/unknown-fixture-icon.svg", "/assets/" + manifest.revision + "/lucide-icons.json"} {
+	for _, path := range []string{"/assets/" + loadAssets().revision + "/lucide/unknown-fixture-icon.svg", "/assets/" + loadAssets().revision + "/lucide-icons.json"} {
 		w = httptest.NewRecorder()
 		serveAsset(w, httptest.NewRequest("GET", path, nil))
 		if w.Code != 404 {
