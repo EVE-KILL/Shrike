@@ -1,8 +1,7 @@
 # Local development stack for the Go port.
 #
-# Deliberately mirrors production topology rather than being minimal: Postgres
-# is pinned to the same patch release, pg_trgm is preinstalled, and one Valkey
-# provides shared caches, coordination, and pub/sub. River uses Postgres.
+# This stack mirrors the production topology. PostgreSQL includes pg_trgm and
+# stores the River queues. Valkey provides caches, coordination, and pub/sub.
 #
 #   docker compose up -d && ./bin/shrike doctor
 #
@@ -10,9 +9,8 @@ name: shrike-go
 
 services:
   postgres:
-    # Pinned to the next production patch (18.4, Debian build) rather than :18,
-    # so local and CI validation happen before the production database moves.
-    image: postgres:18.6
+    # Test this version locally and in CI before changing production.
+    image: postgres:19.0
     environment:
       POSTGRES_USER: evekill
       POSTGRES_PASSWORD: evekill
@@ -30,7 +28,7 @@ services:
       - ./.data/postgres:/var/lib/postgresql
       - ./docker/postgres/init:/docker-entrypoint-initdb.d:ro
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U evekill -d evekill"]
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U evekill -d evekill"]
       interval: 5s
       timeout: 5s
       retries: 20

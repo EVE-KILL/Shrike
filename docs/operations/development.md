@@ -39,6 +39,43 @@
 `make dev DEV_PORT=4001` selects another port. Stop the server with Ctrl+C.
 Local PostgreSQL data persists under `.data/postgres`; restarting Compose preserves it.
 
+## Upgrade local PostgreSQL 18 data
+
+The PostgreSQL 19 image checks the bind mount for clusters from earlier major
+versions and exits if it finds an 18 cluster. To keep the default local
+`evekill` database, stop Shrike and all writers, then dump the running 18
+database. If you have already switched images, temporarily set the Compose
+PostgreSQL image to `postgres:18.6` and start that service first.
+
+```sh
+dump=$(mktemp .data/evekill-18.XXXXXX)
+docker compose exec -T postgres pg_dump -U evekill -d evekill -Fc > "$dump"
+```
+
+Continue after the dump succeeds. If you created additional roles, create
+them in the new cluster before restoring objects they own. The Compose init
+scripts create the standard `evekill` and `evekill_read` roles.
+
+```sh
+docker compose stop postgres
+test ! -e .data/postgres-18 && mv .data/postgres .data/postgres-18
+```
+
+After the move succeeds, select the PostgreSQL 19 image in Compose and start
+the new cluster. Restore the dump and check the schema before restarting any writers.
+
+```sh
+docker compose up -d --wait postgres
+docker compose exec -T postgres pg_restore -U evekill -d evekill --clean --if-exists --exit-on-error < "$dump"
+./bin/shrike db:migrate --apply
+./bin/shrike queue:migrate
+```
+
+Keep the dump and `.data/postgres-18` until you have checked your local data.
+To return to 18 before resuming writes, stop PostgreSQL, move the new cluster
+directory aside, move `.data/postgres-18` back to `.data/postgres`, and start
+the service with the 18.6 image.
+
 ## Verification
 
 ```sh
