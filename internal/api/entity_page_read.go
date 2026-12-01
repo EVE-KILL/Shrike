@@ -20,6 +20,20 @@ import (
 // public /api/{character,corporation,alliance,faction}/{id} routes. A missing
 // entity returns nil, matching the frontend's 404 handling.
 func (r *HomepageReader) EntityDetail(ctx context.Context, kind string, id int64) (map[string]any, error) {
+	return r.entityDetail(ctx, kind, id, entityFullDetail)
+}
+
+// EntityProfile loads the header shared across tabs. Only the history tab needs
+// employment records and stint totals. Top ships belong to the public detail API.
+func (r *HomepageReader) EntityProfile(ctx context.Context, kind string, id int64, history bool) (map[string]any, error) {
+	projection := entityProfileOnly
+	if history {
+		projection = entityProfileWithHistory
+	}
+	return r.entityDetail(ctx, kind, id, projection)
+}
+
+func (r *HomepageReader) entityDetail(ctx context.Context, kind string, id int64, projection entityDetailProjection) (map[string]any, error) {
 	if r == nil || r.db == nil {
 		return nil, fmt.Errorf("entity database is not configured")
 	}
@@ -27,9 +41,12 @@ func (r *HomepageReader) EntityDetail(ctx context.Context, kind string, id int64
 		kind != entityPageAlliance && kind != entityPageFaction) || id < 1 || id > 2_147_483_647 {
 		return nil, fmt.Errorf("invalid entity page identity")
 	}
-	key := fmt.Sprintf("entity-detail:%s:%d", kind, id)
+	if kind == entityPageAlliance || kind == entityPageFaction {
+		projection = entityFullDetail
+	}
+	key := fmt.Sprintf("entity-detail:%s:%d:%d", kind, id, projection)
 	return cachedHomepage(ctx, r, key, 2*time.Minute, func(ctx context.Context) (map[string]any, error) {
-		value, err := loadEntityPageDetail(ctx, Options{DB: r.db}, kind, id, nil)
+		value, err := loadEntityDetail(ctx, r.db, kind, id, projection)
 		if err != nil {
 			var apiErr *legacyAPIError
 			if errors.As(err, &apiErr) && apiErr.Status == http.StatusNotFound {
@@ -567,6 +584,9 @@ func (r *HomepageReader) EntityBattles(ctx context.Context, kind string, id int6
 	}
 	key := fmt.Sprintf("entity-battles:%s:%d:%d", kind, id, page)
 	return cachedHomepage(ctx, r, key, time.Minute, func(ctx context.Context) (EntityBattlesData, error) {
+		if kind == entityPageCorporation || kind == entityPageAlliance {
+			return loadEntityBattleCards(ctx, r.db, kind, id, min(page, conflictMaximumPage))
+		}
 		query := url.Values{"page": {strconv.Itoa(page)}, "limit": {"50"}, kind + "Id": {strconv.FormatInt(id, 10)}}
 		payload, err := readConflictBattles(Options{DB: r.db}, false)(ctx, entityConflictRequest(query))
 		if err != nil {
@@ -737,6 +757,15 @@ func (r *HomepageReader) EntityTop(ctx context.Context, kind string, id int64, s
 // EntityDashboard uses the same windowed stats/breakdown loader as Nuxt's
 // dashboard API, with a small cache for repeat page and period requests.
 func (r *HomepageReader) EntityDashboard(ctx context.Context, kind string, id int64, days int) (EntityDashboard, error) {
+	return r.entityDashboard(ctx, kind, id, days, false)
+}
+
+// EntityDashboardForPage loads the statistics displayed by the HTML dashboard.
+func (r *HomepageReader) EntityDashboardForPage(ctx context.Context, kind string, id int64, days int) (EntityDashboard, error) {
+	return r.entityDashboard(ctx, kind, id, days, true)
+}
+
+func (r *HomepageReader) entityDashboard(ctx context.Context, kind string, id int64, days int, forPage bool) (EntityDashboard, error) {
 	if r == nil || r.db == nil {
 		return EntityDashboard{}, fmt.Errorf("entity database is not configured")
 	}
@@ -745,9 +774,15 @@ func (r *HomepageReader) EntityDashboard(ctx context.Context, kind string, id in
 		(days != 0 && days != 14 && days != 30 && days != 90 && days != 180 && days != 365) {
 		return EntityDashboard{}, fmt.Errorf("invalid entity dashboard options")
 	}
-	key := fmt.Sprintf("entity-dashboard:%s:%d:%d", kind, id, days)
+	prefix := "entity-dashboard"
+	// Organization pages display all fields of the typed dashboard, so both
+	// readers can reuse the same cached response.
+	if forPage && kind == entityPageCharacter {
+		prefix = "entity-dashboard-page"
+	}
+	key := fmt.Sprintf("%s:%s:%d:%d", prefix, kind, id, days)
 	return cachedHomepage(ctx, r, key, 2*time.Minute, func(ctx context.Context) (EntityDashboard, error) {
-		value, err := loadEntityDashboardStats(ctx, r.db, kind, entityType, id, days, entityPageDaysWindow(days))
+		value, err := readEntityDashboardStats(ctx, r.db, kind, entityType, id, days, entityPageDaysWindow(days), forPage)
 		if err != nil {
 			return EntityDashboard{}, err
 		}

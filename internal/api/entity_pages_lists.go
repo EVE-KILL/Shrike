@@ -635,8 +635,16 @@ func loadEntityPageKilllist(
 	)
 	args := append(scope.Args, limit+1, scope.Offset)
 	limitParameter, offsetParameter := len(args)-1, len(args)
+	// Select the ordered page before resolving names and final blows. Combined
+	// roles and deeper offsets can produce many more candidates than we display.
 	killSQL := fmt.Sprintf(`
-		WITH scoped AS MATERIALIZED (%s)
+		WITH scoped AS MATERIALIZED (%s), page AS (
+			SELECT k.*
+			FROM scoped
+			JOIN killmails k USING (killmail_id)
+			ORDER BY %s
+			LIMIT $%d OFFSET $%d
+		)
 		SELECT k.killmail_id, k.killmail_hash, k.killmail_time,
 		       COALESCE(k.total_value, 0)::double precision AS total_value,
 		       COALESCE(k.attacker_count, 0)::int AS attacker_count,
@@ -663,8 +671,7 @@ func loadEntityPageKilllist(
 		       k.solar_system_id, system.system_name AS solar_system_name,
 		       system.security AS solar_system_security,
 		       k.region_id, region.name AS region_name
-		FROM scoped
-		JOIN killmails k USING (killmail_id)
+		FROM page k
 		LEFT JOIN LATERAL (
 			SELECT character_id, corporation_id, alliance_id, ship_type_id
 			FROM killmail_attackers
@@ -691,9 +698,8 @@ func loadEntityPageKilllist(
 		LEFT JOIN solar_systems system
 		  ON system.solar_system_id = k.solar_system_id
 		LEFT JOIN regions region ON region.region_id = k.region_id
-		ORDER BY %s
-		LIMIT $%d OFFSET $%d`,
-		scope.SQL, scope.Order, limitParameter, offsetParameter,
+		ORDER BY %s`,
+		scope.SQL, scope.Order, limitParameter, offsetParameter, scope.Order,
 	)
 
 	queries := []databaseQuery{{SQL: killSQL, Args: args}}

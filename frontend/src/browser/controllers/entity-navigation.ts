@@ -19,6 +19,9 @@ export class EntityNavigationController extends FragmentSections<'tab'> {
   private get nav() {return this.q<HTMLElement>('.entity-tabs')}
   connect() {
     this.alive = true;this.displayedURL = location.href;this.element.dataset.entityReady = 'false';const generation = ++this.generation;this.reveal()
+    // Explicit tab links already identify the content to activate. Only the
+    // profile root can redirect according to the user's account preferences.
+    if(location.pathname !== this.identity.path) {this.activate();return}
     void readBrowserSession().catch(()=>null).then(()=>{
       if(!this.alive || generation !== this.generation || this.navigation) return
       if(this.preferenceCanceled) {this.activate();return}

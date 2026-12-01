@@ -286,8 +286,8 @@ templ entityTopLists(view entityPageView, lists api.EntityTopLists) {
 
 templ entityHeader(view entityPageView) {
 	<header class="hero-surface glass-panel entity-hero">
-		if view.Background != "" {
-			<img class="entity-hero-background" src={ view.Background } alt="" loading="lazy"/>
+		if view.Image != "" {
+			<img class="entity-hero-background" src={ view.Image } alt="" loading="lazy"/>
 			<div class="entity-hero-shade"></div>
 		}
 		<div class="entity-hero-top">
@@ -445,13 +445,13 @@ templ entityHeader(view entityPageView) {
 				if (view.Kind == "character" && view.Identity.CorporationID > 0) || ((view.Kind == "character" || view.Kind == "corporation") && view.Identity.AllianceID > 0) || (view.Kind == "alliance" && view.Identity.ExecutorCorporationID > 0) {
 					<div class="entity-affiliations">
 						if view.Kind == "character" && view.Identity.CorporationID > 0 {
-							<a href={ idPath("corporation", view.Identity.CorporationID) }><img src={ eveEntityImage("corporation", view.Identity.CorporationID, 128) } alt={ view.Identity.CorporationName } width="80" height="80"/></a>
+							<a href={ idPath("corporation", view.Identity.CorporationID) }><img src={ eveEntityImage("corporation", view.Identity.CorporationID, 128) } alt={ view.Identity.CorporationName } width="80" height="80" loading="lazy"/></a>
 						}
 						if (view.Kind == "character" || view.Kind == "corporation") && view.Identity.AllianceID > 0 {
-							<a href={ idPath("alliance", view.Identity.AllianceID) }><img src={ eveEntityImage("alliance", view.Identity.AllianceID, 128) } alt={ view.Identity.AllianceName } width="80" height="80"/></a>
+							<a href={ idPath("alliance", view.Identity.AllianceID) }><img src={ eveEntityImage("alliance", view.Identity.AllianceID, 128) } alt={ view.Identity.AllianceName } width="80" height="80" loading="lazy"/></a>
 						}
 						if view.Kind == "alliance" && view.Identity.ExecutorCorporationID > 0 {
-							<a href={ idPath("corporation", view.Identity.ExecutorCorporationID) }><img src={ eveEntityImage("corporation", view.Identity.ExecutorCorporationID, 128) } alt="Executor corporation" width="80" height="80"/></a>
+							<a href={ idPath("corporation", view.Identity.ExecutorCorporationID) }><img src={ eveEntityImage("corporation", view.Identity.ExecutorCorporationID, 128) } alt="Executor corporation" width="80" height="80" loading="lazy"/></a>
 						}
 					</div>
 				}

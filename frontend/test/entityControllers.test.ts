@@ -61,6 +61,33 @@ async function mount(name='character',mode:'all'|'content'|'navigation'|'widgets
 function pendingRequests() {const pending:Array<{path:string;signal:AbortSignal;complete:(response:Response)=>void}> = [];fetchMock.mockImplementation((path,options)=>new Promise(resolve=>pending.push({path:String(path),signal:options!.signal!,complete:resolve})));return pending}
 function hide() {window.dispatchEvent(new PageTransitionEvent('pagehide'))}
 function show() {const event = new PageTransitionEvent('pageshow');Object.defineProperty(event,'persisted',{value:true});window.dispatchEvent(event)}
+
+test('an explicit feed activates while the account lookup is pending',async()=>{
+  session.read.mockImplementation(()=>new Promise(()=>{}))
+  const root = await mount('kills')
+  expect(root.dataset.entityReady).toBe('true')
+  expect(session.read).not.toHaveBeenCalled()
+  expect(FakeSocket.instances).toHaveLength(1)
+})
+
+test('valuable tab reselection keeps the rendered card and shares pending work',async()=>{
+  const root = await mount('character','widgets'),card = q(root,'.valuable-card')
+  const pending = pendingRequests()
+  const kills = q<HTMLButtonElement>(root,'[data-entity-valuable="kills"]')
+  const ships = q<HTMLButtonElement>(root,'[data-entity-valuable="ships"]')
+  kills.click()
+  expect(pending).toHaveLength(0)
+  ships.click();ships.click()
+  expect(pending).toHaveLength(1)
+  expect(pending[0].signal.aborted).toBe(false)
+  kills.click()
+  expect(pending[0].signal.aborted).toBe(true)
+  pending[0].complete(Response.json({entries:[]}))
+  await settle()
+  expect(pending).toHaveLength(1)
+  expect(q(root,'.valuable-card')).toBe(card)
+  expect(q(root,'[data-entity-valuable-content]').hasAttribute('aria-busy')).toBe(false)
+})
 beforeEach(()=>{for(const [name,controller] of [['entity-navigation',EntityNavigationController],['entity-valuable',EntityValuableController],['entity-classes',EntityShipClassesController],['entity-content',EntityContentController]] as const) registerController(name,controller).handleError = errors;errors.mockClear();session.read.mockReset().mockResolvedValue(null);FakeSocket.instances = [];vi.stubGlobal('WebSocket',FakeSocket);vi.spyOn(window,'matchMedia').mockImplementation(query=>({matches:false,media:query,onchange:null,addListener:()=>{},removeListener:()=>{},addEventListener:()=>{},removeEventListener:()=>{},dispatchEvent:()=>true}));fetchMock = vi.fn<typeof fetch>(async path=>response(String(path)));vi.stubGlobal('fetch',fetchMock);document.cookie = 'ek_prefs=; MaxAge=0; Path=/'})
 afterEach(async()=>{vi.useRealTimers();document.body.replaceChildren();await settle();expect(errors.mock.calls.map(call=>String(call[0]))).toEqual([]);vi.unstubAllGlobals();vi.restoreAllMocks();document.cookie = 'ek_prefs=; MaxAge=0; Path=/'})
 

@@ -146,10 +146,10 @@ type HomepageReader interface {
 // EntityReader shares the public entity-page loader with the API while
 // keeping entity routes independent from the homepage's widget reader.
 type EntityReader interface {
-	EntityDetail(context.Context, string, int64) (map[string]any, error)
+	EntityProfile(context.Context, string, int64, bool) (map[string]any, error)
 	EntityKilllist(context.Context, string, int64, string, int, int, *int64, int64) (api.KilllistPage, error)
 	EntityTopLists(context.Context, string, int64, int) (api.EntityTopLists, error)
-	EntityDashboard(context.Context, string, int64, int) (api.EntityDashboard, error)
+	EntityDashboardForPage(context.Context, string, int64, int) (api.EntityDashboard, error)
 	EntityTop(context.Context, string, int64, string, string) (api.EntityTopData, error)
 	EntityAchievements(context.Context, int64) ([]api.EntityAchievement, error)
 	EntityMembers(context.Context, string, int64, int, string, int, int64) (api.EntityMembersData, error)

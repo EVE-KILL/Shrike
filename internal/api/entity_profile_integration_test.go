@@ -1,0 +1,113 @@
+package api
+
+import (
+	"encoding/json"
+	"testing"
+)
+
+func TestEntityProfileHistoryAndPublicDetailCacheIndependently(t *testing.T) {
+	ctx, pool := localAPITestPool(t, "shrike_entity_profile_")
+	_, err := pool.Exec(ctx, `
+		INSERT INTO characters(character_id, name) VALUES (71001, 'Pilot'), (71002, 'New pilot');
+		INSERT INTO corporations(corporation_id, name, ticker) VALUES (72001, 'Corp', 'CORP');
+		INSERT INTO character_corporation_history(character_id, record_id, corporation_id, start_date)
+			VALUES (71001, 1, 72001, CURRENT_DATE - 2);
+		INSERT INTO corporation_alliance_history(corporation_id, record_id, alliance_id, start_date)
+			VALUES (72001, 2, NULL, CURRENT_DATE);
+		INSERT INTO stats(entity_type, entity_id, period_type, period_start, kills, losses)
+			VALUES (0, 71001, 0, CURRENT_DATE, 3, 1);
+		INSERT INTO stats_breakdowns(entity_type, entity_id, dim_category, dim_id, period_type, period_start, kills)
+			VALUES (0, 71001, 0, 587, 2, CURRENT_DATE, 3);`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	reader := newCachedHomepageReader(pool, nil, NewResponseCache(nil, 1<<20), "profile-test")
+	for _, tc := range []struct {
+		kind, historyField string
+		id                 int64
+	}{
+		{"character", "corporationHistory", 71001},
+		{"corporation", "allianceHistory", 72001},
+	} {
+		for range 2 { // Exercise both freshly loaded and JSON-decoded cached values.
+			header, err := reader.EntityProfile(ctx, tc.kind, tc.id, false)
+			if err != nil || header[tc.kind] == nil || header[tc.historyField] != nil || header["topShips"] != nil {
+				t.Fatalf("%s profile: %#v, %v", tc.kind, header, err)
+			}
+			public, err := reader.EntityDetail(ctx, tc.kind, tc.id)
+			if err != nil || public[tc.historyField] == nil || (tc.kind == "character" && public["topShips"] == nil) {
+				t.Fatalf("%s public detail: %#v, %v", tc.kind, public, err)
+			}
+			history, err := reader.EntityProfile(ctx, tc.kind, tc.id, true)
+			if err != nil || history["topShips"] != nil {
+				t.Fatalf("%s history: %#v, %v", tc.kind, history, err)
+			}
+			for key, value := range history {
+				got, err := json.Marshal(value)
+				if err != nil {
+					t.Fatal(err)
+				}
+				want, err := json.Marshal(public[key])
+				if err != nil || string(got) != string(want) {
+					t.Fatalf("%s history differs at %s: %s vs %s (%v)", tc.kind, key, got, want, err)
+				}
+			}
+			data, err := json.Marshal(history[tc.historyField])
+			var entries []struct{ Kills, Losses int }
+			if err != nil || json.Unmarshal(data, &entries) != nil || len(entries) != 1 || (tc.kind == "character" && (entries[0].Kills != 3 || entries[0].Losses != 1)) {
+				t.Fatalf("%s history or stint totals changed: %s", tc.kind, data)
+			}
+		}
+	}
+	empty, err := reader.EntityProfile(ctx, "character", 71002, true)
+	if err != nil || empty["corporationHistoryQueued"] != true {
+		t.Fatalf("missing history: %#v, %v", empty, err)
+	}
+	missing, err := reader.EntityProfile(ctx, "character", 71003, false)
+	if err != nil || missing != nil {
+		t.Fatalf("missing profile: %#v, %v", missing, err)
+	}
+}
+
+func TestEntityCombinedPageEnrichesOrderedDistinctKills(t *testing.T) {
+	ctx, pool := localAPITestPool(t, "shrike_entity_killlist_")
+	_, err := pool.Exec(ctx, `
+		INSERT INTO characters(character_id, name) VALUES (71001, 'Pilot'), (71002, 'Other pilot');
+		INSERT INTO killmails(killmail_id, killmail_hash, killmail_time, victim_character_id, solar_system_id)
+			SELECT id, 'test', '2026-01-01'::timestamptz + (id / 3) * interval '1 minute',
+			       CASE WHEN id % 2 = 0 THEN 71001 ELSE 71002 END, 30000142
+			FROM generate_series(1, 21) id;
+		INSERT INTO killmail_attackers(killmail_id, attacker_index, character_id, final_blow, killmail_time)
+			SELECT killmail_id, 0, 71001, true, killmail_time FROM killmails;
+		INSERT INTO stats(entity_type,entity_id,period_type,period_start,kills,losses)
+			VALUES (0,71001,0,CURRENT_DATE,21,10);`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	reader := NewHomepageReader(pool)
+	for _, tc := range []struct {
+		page        int
+		after       *int64
+		first, last int64
+		n           int
+		more        bool
+	}{
+		{1, nil, 21, 12, 10, true},
+		{2, nil, 11, 2, 10, true},
+		{3, nil, 1, 1, 1, true}, // Public numbered pages use the stats total, including both roles.
+		{1, new(int64(12)), 11, 2, 10, true},
+	} {
+		result, err := reader.EntityKilllist(ctx, "character", 71001, "combined", tc.page, 10, tc.after, 0)
+		if err != nil || len(result.Kills) != tc.n || result.HasMore != tc.more || result.TotalPages != 4 {
+			t.Fatalf("page %d: %+v, %v", tc.page, result, err)
+		}
+		for index, k := range result.Kills {
+			if k.KillmailID != tc.first-int64(index) || k.FinalBlowCharacterName != "Pilot" {
+				t.Fatalf("page %d row %d: %+v", tc.page, index, k)
+			}
+		}
+		if result.Kills[tc.n-1].KillmailID != tc.last || ((tc.page == 1) != (result.Cursor != nil)) {
+			t.Fatalf("page %d cursor/end changed: %+v", tc.page, result)
+		}
+	}
+}

@@ -16,8 +16,8 @@ import (
 // HomepageReader queries in the read-only database.
 type fixtureEntityReader struct{ frontend.EntityReader }
 
-func (r fixtureEntityReader) EntityDetail(ctx context.Context, kind string, id int64) (map[string]any, error) {
-	data, err := r.EntityReader.EntityDetail(ctx, kind, id)
+func (r fixtureEntityReader) EntityProfile(ctx context.Context, kind string, id int64, history bool) (map[string]any, error) {
+	data, err := r.EntityReader.EntityProfile(ctx, kind, id, history)
 	if err == nil && data == nil && kind == "faction" && (id == 500001 || id == 500003) {
 		return map[string]any{"faction": map[string]any{"name": fmt.Sprintf("Fixture Faction %d", id)}}, nil
 	}

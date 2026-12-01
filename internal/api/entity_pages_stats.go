@@ -111,86 +111,46 @@ func loadEntityDashboardStats(
 	days int,
 	window string,
 ) (map[string]any, error) {
+	return readEntityDashboardStats(ctx, db, kind, entityType, id, days, window, false)
+}
+
+// The API includes ships for all entity types and weekday matrices for pilots.
+// The Go character page displays hourly kills and affiliation rankings.
+func readEntityDashboardStats(ctx context.Context, db Database, kind string, entityType int, id int64, days int, window string, forPage bool) (map[string]any, error) {
 	periodType, fromDate := statsWindow(window)
 	statsSQL := `
 		SELECT
 			COALESCE(SUM(kills), 0)::bigint AS kills,
 			COALESCE(SUM(losses), 0)::bigint AS losses,
 			COALESCE(SUM(solo_kills), 0)::bigint AS solo_kills,
-			COALESCE(SUM(solo_losses), 0)::bigint AS solo_losses,
 			COALESCE(SUM(npc_losses), 0)::bigint AS npc_losses,
 			COALESCE(SUM(final_blows), 0)::bigint AS final_blows,
 			COALESCE(SUM(points), 0)::bigint AS points,
 			COALESCE(SUM(isk_destroyed), 0)::double precision AS isk_destroyed,
-			COALESCE(SUM(isk_lost), 0)::double precision AS isk_lost,
-			COALESCE(SUM(damage_dealt), 0)::bigint AS damage_dealt,
-			COALESCE(SUM(damage_taken), 0)::bigint AS damage_taken,
-			COALESCE(SUM(sum_attacker_count), 0)::bigint AS sum_attacker_count
-		FROM stats
-		WHERE entity_type = $1 AND entity_id = $2 AND period_type = $3`
+			COALESCE(SUM(isk_lost), 0)::double precision AS isk_lost`
+	if kind == entityPageCharacter {
+		statsSQL += `,
+			COALESCE(SUM(solo_losses), 0)::bigint AS solo_losses,
+			COALESCE(SUM(sum_attacker_count), 0)::bigint AS sum_attacker_count`
+		if !forPage {
+			statsSQL += `,
+				COALESCE(SUM(damage_dealt), 0)::bigint AS damage_dealt,
+				COALESCE(SUM(damage_taken), 0)::bigint AS damage_taken`
+		}
+	}
+	statsSQL += ` FROM stats WHERE entity_type = $1 AND entity_id = $2 AND period_type = $3`
 	statsArgs := []any{entityType, id, periodType}
 	if fromDate != "" {
 		statsSQL += ` AND period_start >= $4::date`
 		statsArgs = append(statsArgs, fromDate)
 	}
-	breakdownSQL := `
-		WITH grouped AS (
-			SELECT dim_category, dim_id,
-			       COALESCE(SUM(kills), 0)::bigint AS kills,
-			       COALESCE(SUM(losses), 0)::bigint AS losses,
-			       COALESCE(SUM(isk_destroyed), 0)::double precision AS isk_destroyed,
-			       COALESCE(SUM(isk_lost), 0)::double precision AS isk_lost
-			FROM stats_breakdowns
-			WHERE entity_type = $1 AND entity_id = $2
-			  AND period_type = $3
-			  AND dim_category = $4`
-	if fromDate != "" {
-		breakdownSQL += ` AND period_start >= $5::date`
+	queries := []databaseQuery{{SQL: statsSQL, Args: statsArgs}}
+	categories := []int16{dimShipFlown, dimShipLost, dimDiesToCorporation, dimDiesToAlliance}
+	if forPage && kind == entityPageCharacter {
+		categories = categories[2:]
 	}
-	breakdownSQL += `
-			GROUP BY dim_category, dim_id
-		), top AS (
-			SELECT * FROM grouped
-			ORDER BY CASE
-			  WHEN dim_category IN (1, 21, 22) THEN losses
-			  ELSE kills
-			END DESC, dim_id
-			LIMIT 10
-		)
-		SELECT grouped.dim_category, grouped.dim_id,
-		       grouped.kills, grouped.losses,
-		       grouped.isk_destroyed, grouped.isk_lost,
-		       CASE
-		         WHEN grouped.dim_category IN (0, 1) THEN COALESCE(t.name, 'Unknown')
-		         WHEN grouped.dim_category = 21 THEN COALESCE(c.name, 'Unknown')
-		         WHEN grouped.dim_category = 22 THEN COALESCE(a.name, 'Unknown')
-		       END AS name
-		FROM top grouped
-		LEFT JOIN inv_types t
-		  ON grouped.dim_category IN (0, 1) AND t.type_id = grouped.dim_id
-		LEFT JOIN corporations c
-		  ON grouped.dim_category = 21 AND c.corporation_id = grouped.dim_id
-		LEFT JOIN alliances a
-		  ON grouped.dim_category = 22 AND a.alliance_id = grouped.dim_id
-		ORDER BY CASE
-		  WHEN grouped.dim_category IN (1, 21, 22) THEN grouped.losses
-		  ELSE grouped.kills
-		END DESC, grouped.dim_id`
-
-	queries := []databaseQuery{
-		{SQL: statsSQL, Args: statsArgs},
-	}
-	// Each category is an independent index range. Running the four exact
-	// aggregates concurrently cuts cold-cache dashboard latency without a
-	// second 60+ GB covering index on stats_breakdowns.
-	for _, category := range []int16{
-		dimShipFlown, dimShipLost, dimDiesToCorporation, dimDiesToAlliance,
-	} {
-		args := []any{entityType, id, periodType, category}
-		if fromDate != "" {
-			args = append(args, fromDate)
-		}
-		queries = append(queries, databaseQuery{SQL: breakdownSQL, Args: args})
+	for _, category := range categories {
+		queries = append(queries, dashboardBreakdown(entityType, id, periodType, fromDate, category, !forPage))
 	}
 	breakdownResultEnd := len(queries)
 	characterResultStart := breakdownResultEnd
@@ -203,31 +163,14 @@ func loadEntityDashboardStats(
 			rawDays := min(days, 100000)
 			since = time.Now().UTC().AddDate(0, 0, -rawDays)
 		}
+		activitySQL := dashboardActivitySQL
+		if forPage {
+			activitySQL = `SELECT EXTRACT(HOUR FROM killmail_time)::int AS hour, count(*)::bigint AS kills
+				FROM killmail_attackers WHERE character_id = $1 AND killmail_time >= $2 GROUP BY hour`
+		}
 		queries = append(queries,
 			databaseQuery{
-				SQL: `
-					WITH activity AS (
-						SELECT EXTRACT(HOUR FROM a.killmail_time)::int AS hour,
-						       EXTRACT(DOW FROM a.killmail_time)::int AS dow,
-						       COUNT(*)::bigint AS kills, 0::bigint AS losses
-						FROM killmail_attackers a
-						WHERE a.character_id = $1
-						  AND a.killmail_time >= $2
-						GROUP BY hour, dow
-						UNION ALL
-						SELECT EXTRACT(HOUR FROM k.killmail_time)::int AS hour,
-						       EXTRACT(DOW FROM k.killmail_time)::int AS dow,
-						       0::bigint AS kills, COUNT(*)::bigint AS losses
-						FROM killmails k
-						WHERE k.victim_character_id = $1
-						  AND k.killmail_time >= $2
-						GROUP BY hour, dow
-					)
-					SELECT hour, dow, SUM(kills)::bigint AS kills,
-					       SUM(losses)::bigint AS losses
-					FROM activity
-					GROUP BY hour, dow
-					ORDER BY dow, hour`,
+				SQL:  activitySQL,
 				Args: []any{id, since},
 			},
 			databaseQuery{
@@ -242,37 +185,12 @@ func loadEntityDashboardStats(
 		return nil, err
 	}
 	stats := firstOrEmpty(results[0])
-	breakdowns := []map[string]any{}
-	for _, rows := range results[1:breakdownResultEnd] {
-		breakdowns = append(breakdowns, rows...)
+	rankings := map[int16][]map[string]any{
+		dimShipFlown: {}, dimShipLost: {}, dimDiesToCorporation: {}, dimDiesToAlliance: {},
 	}
-	topUsed := []map[string]any{}
-	topLost := []map[string]any{}
-	diesCorps := []map[string]any{}
-	diesAlliances := []map[string]any{}
-	for _, row := range breakdowns {
-		category := int64OrZero(row["dim_category"])
-		switch category {
-		case dimShipFlown:
-			topUsed = append(topUsed, map[string]any{
-				"ship_type_id": row["dim_id"], "ship_name": row["name"],
-				"count": row["kills"],
-			})
-		case dimShipLost:
-			topLost = append(topLost, map[string]any{
-				"ship_type_id": row["dim_id"], "ship_name": row["name"],
-				"count": row["losses"],
-			})
-		case dimDiesToCorporation:
-			diesCorps = append(diesCorps, map[string]any{
-				"id": row["dim_id"], "name": row["name"],
-				"count": row["losses"], "isk_value": row["isk_lost"],
-			})
-		case dimDiesToAlliance:
-			diesAlliances = append(diesAlliances, map[string]any{
-				"id": row["dim_id"], "name": row["name"],
-				"count": row["losses"], "isk_value": row["isk_lost"],
-			})
+	for i, rows := range results[1:breakdownResultEnd] {
+		if len(rows) > 0 {
+			rankings[categories[i]] = rows
 		}
 	}
 
@@ -292,18 +210,20 @@ func loadEntityDashboardStats(
 	}
 	out := map[string]any{
 		"stats":              statsOut,
-		"topShipsUsed":       topUsed,
-		"topShipsLost":       topLost,
-		"diesToCorporations": diesCorps,
-		"diesToAlliances":    diesAlliances,
+		"topShipsUsed":       rankings[dimShipFlown],
+		"topShipsLost":       rankings[dimShipLost],
+		"diesToCorporations": rankings[dimDiesToCorporation],
+		"diesToAlliances":    rankings[dimDiesToAlliance],
 	}
 	if kind != entityPageCharacter {
 		return out, nil
 	}
 
 	statsOut["solo_losses"] = int64OrZero(stats["solo_losses"])
-	statsOut["damage_dealt"] = int64OrZero(stats["damage_dealt"])
-	statsOut["damage_taken"] = int64OrZero(stats["damage_taken"])
+	if !forPage {
+		statsOut["damage_dealt"] = int64OrZero(stats["damage_dealt"])
+		statsOut["damage_taken"] = int64OrZero(stats["damage_taken"])
+	}
 	if kills > 0 {
 		blob := float64(int64OrZero(stats["sum_attacker_count"])) / float64(kills)
 		statsOut["blob_factor"] = math.Round(blob*100) / 100
@@ -312,11 +232,13 @@ func loadEntityDashboardStats(
 	}
 
 	heatMap := make(map[int]int64, 24)
-	killsMatrix := make([][]int64, 7)
-	lossesMatrix := make([][]int64, 7)
-	for day := range 7 {
-		killsMatrix[day] = make([]int64, 24)
-		lossesMatrix[day] = make([]int64, 24)
+	var killsMatrix, lossesMatrix [][]int64
+	if !forPage {
+		killsMatrix, lossesMatrix = make([][]int64, 7), make([][]int64, 7)
+		for day := range 7 {
+			killsMatrix[day] = make([]int64, 24)
+			lossesMatrix[day] = make([]int64, 24)
+		}
 	}
 	for hour := range 24 {
 		heatMap[hour] = 0
@@ -328,10 +250,11 @@ func loadEntityDashboardStats(
 			continue
 		}
 		killsAt := int64OrZero(row["kills"])
-		lossesAt := int64OrZero(row["losses"])
 		heatMap[hour] += killsAt
-		killsMatrix[day][hour] = killsAt
-		lossesMatrix[day][hour] = lossesAt
+		if !forPage {
+			killsMatrix[day][hour] = killsAt
+			lossesMatrix[day][hour] = int64OrZero(row["losses"])
+		}
 	}
 	peakHour, peakCount := 0, int64(0)
 	for hour := range 24 {
@@ -361,13 +284,73 @@ func loadEntityDashboardStats(
 		}
 	}
 	out["heatMap"] = heatMap
-	out["activity"] = map[string]any{
-		"kills": killsMatrix, "losses": lossesMatrix,
+	if !forPage {
+		out["activity"] = map[string]any{"kills": killsMatrix, "losses": lossesMatrix}
 	}
 	out["fliesWithCorporations"] = flownWithCorps
 	out["fliesWithAlliances"] = flownWithAlliances
 	return out, nil
 }
+
+// Each ranking reads its own index range in parallel. Select only the
+// measures and name table needed by that ranking, joining after LIMIT.
+func dashboardBreakdown(entityType int, id int64, periodType int, fromDate string, category int16, includeISK bool) databaseQuery {
+	measure, names, nameID := "losses", "inv_types", "type_id"
+	switch category {
+	case dimShipFlown:
+		measure = "kills"
+	case dimDiesToCorporation:
+		names, nameID = "corporations", "corporation_id"
+	case dimDiesToAlliance:
+		names, nameID = "alliances", "alliance_id"
+	}
+	columns := "dim_id, COALESCE(SUM(" + measure + "), 0)::bigint AS count"
+	fields := "top.dim_id AS ship_type_id, top.count, COALESCE(n.name, 'Unknown') AS ship_name"
+	if category == dimDiesToCorporation || category == dimDiesToAlliance {
+		fields = "top.dim_id AS id, top.count, COALESCE(n.name, 'Unknown') AS name"
+		if includeISK {
+			columns += ", COALESCE(SUM(isk_lost), 0)::double precision AS isk_lost"
+			fields += ", top.isk_lost AS isk_value"
+		}
+	}
+	query := databaseQuery{Args: []any{entityType, id, periodType, category}}
+	where := "entity_type = $1 AND entity_id = $2 AND period_type = $3 AND dim_category = $4"
+	if fromDate != "" {
+		where += " AND period_start >= $5::date"
+		query.Args = append(query.Args, fromDate)
+	}
+	query.SQL = `SELECT ` + fields + `
+		FROM (SELECT ` + columns + ` FROM stats_breakdowns
+		      WHERE ` + where + `
+		      GROUP BY dim_id ORDER BY count DESC, dim_id LIMIT 10) top
+		LEFT JOIN ` + names + ` n ON n.` + nameID + ` = top.dim_id
+		ORDER BY top.count DESC, top.dim_id`
+	return query
+}
+
+const dashboardActivitySQL = `
+	WITH activity AS (
+		SELECT EXTRACT(HOUR FROM a.killmail_time)::int AS hour,
+		       EXTRACT(DOW FROM a.killmail_time)::int AS dow,
+		       COUNT(*)::bigint AS kills, 0::bigint AS losses
+		FROM killmail_attackers a
+		WHERE a.character_id = $1
+		  AND a.killmail_time >= $2
+		GROUP BY hour, dow
+		UNION ALL
+		SELECT EXTRACT(HOUR FROM k.killmail_time)::int AS hour,
+		       EXTRACT(DOW FROM k.killmail_time)::int AS dow,
+		       0::bigint AS kills, COUNT(*)::bigint AS losses
+		FROM killmails k
+		WHERE k.victim_character_id = $1
+		  AND k.killmail_time >= $2
+		GROUP BY hour, dow
+	)
+	SELECT hour, dow, SUM(kills)::bigint AS kills,
+	       SUM(losses)::bigint AS losses
+	FROM activity
+	GROUP BY hour, dow
+	ORDER BY dow, hour`
 
 // Archived kills outside the backfilled window and kills from older writers
 // use one indexed attacker read per missing projection.

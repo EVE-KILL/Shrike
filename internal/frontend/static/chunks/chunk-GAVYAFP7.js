@@ -1,0 +1,2 @@
+// Generated browser asset. Edit frontend/src/browser and run npm --prefix frontend run build.
+function r(t,i){switch(i){case"solo":return t.is_solo===!0;case"npc":return t.is_npc===!0;case"big":return(t.total_value??0)>=1e9;case"5b":return(t.total_value??0)>=5e9;case"10b":return(t.total_value??0)>=1e10;default:return!0}}var e={tech1:1,tech2:2,faction:4,tech3:14};function c(t,i){switch(i){case"t1":return(t??e.tech1)===e.tech1;case"t2":return t===e.tech2;case"t3":return t===e.tech3;case"faction":return t===e.faction;default:return!0}}export{r as a,c as b};

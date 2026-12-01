@@ -12,7 +12,7 @@ import (
 
 type testEntityReader struct{}
 
-func (testEntityReader) EntityDetail(_ context.Context, kind string, _ int64) (map[string]any, error) {
+func (testEntityReader) EntityProfile(_ context.Context, kind string, _ int64, _ bool) (map[string]any, error) {
 	return map[string]any{
 		kind:          map[string]any{"name": "Test Entity", "ticker": "TEST", "palette": map[string]string{"main_color": "#dd8822"}},
 		"stats":       map[string]any{"kills": 42, "losses": 2, "efficiency": 95},
@@ -29,7 +29,7 @@ func (testEntityReader) EntityTopLists(context.Context, string, int64, int) (api
 	return api.EntityTopLists{Killed: api.EntityTopCollection{Characters: []api.TopEntry{{ID: 123, Name: "Target", Count: 4}}}}, nil
 }
 
-func (testEntityReader) EntityDashboard(context.Context, string, int64, int) (api.EntityDashboard, error) {
+func (testEntityReader) EntityDashboardForPage(context.Context, string, int64, int) (api.EntityDashboard, error) {
 	return api.EntityDashboard{Stats: api.EntityDashboardStats{Kills: 10, Losses: 1, Efficiency: 91}, HeatMap: map[string]int64{"0": 5}}, nil
 }
 
@@ -161,7 +161,7 @@ func TestEntityTabFragmentKeepsShellOutOfResponse(t *testing.T) {
 
 type testCorporationDashboardReader struct{ testEntityReader }
 
-func (testCorporationDashboardReader) EntityDashboard(_ context.Context, _ string, _ int64, days int) (api.EntityDashboard, error) {
+func (testCorporationDashboardReader) EntityDashboardForPage(_ context.Context, _ string, _ int64, days int) (api.EntityDashboard, error) {
 	return api.EntityDashboard{
 		Stats:              api.EntityDashboardStats{Kills: int64(days), Losses: 2, Efficiency: 75},
 		TopShipsUsed:       []api.EntityShipEntry{{ShipTypeID: 638, ShipName: "Raven", Count: 12}},

@@ -215,6 +215,57 @@ func battleDateConditions(after, before *time.Time) ([]string, []any) {
 	return where, args
 }
 
+// Entity pages show 50 public battle cards in descending (start_time, battle_id)
+// order. Active entities can fill a page from the latest 4096 battles without
+// reading their entire membership history. Skip that probe for small histories.
+func loadEntityBattleCards(ctx context.Context, db Database, kind string, id int64, page int) (EntityBattlesData, error) {
+	column := "corporation_id"
+	if kind == entityPageAlliance {
+		column = "alliance_id"
+	}
+	rows, err := queryMaps(ctx, db, `
+		WITH recent_page AS (
+			SELECT recent.battle_id
+			FROM (
+				SELECT battle_id, start_time FROM battles
+				ORDER BY start_time DESC, battle_id DESC LIMIT 4096
+			) recent
+			WHERE $2 + 50 <= 4096 AND EXISTS (
+				SELECT 1 FROM battle_team_members WHERE `+column+` = $1 OFFSET 2048 LIMIT 1
+			) AND (
+				SELECT true FROM battle_teams t
+				JOIN battle_team_members m ON m.battle_team_id = t.id
+				WHERE t.battle_id = recent.battle_id AND m.`+column+` = $1 LIMIT 1
+			)
+			ORDER BY recent.start_time DESC, recent.battle_id DESC LIMIT 50 OFFSET $2
+		)
+		SELECT `+conflictBattleCardColumns+`
+		FROM battles b
+		`+conflictBattleLocationJoins+`
+		WHERE b.battle_id = ANY(COALESCE(
+			(SELECT array_agg(battle_id) FROM recent_page HAVING count(*) = 50),
+			-- A partial recent page may have older matches. Page the entire
+			-- history using the entity, team and battle indexes in sequence.
+			ARRAY(
+				SELECT history.battle_id FROM battles history
+				WHERE history.battle_id = ANY(ARRAY(
+					SELECT t.battle_id FROM battle_teams t WHERE t.id = ANY(ARRAY(
+						SELECT m.battle_team_id FROM battle_team_members m WHERE m.`+column+` = $1
+					))
+				))
+				ORDER BY history.start_time DESC, history.battle_id DESC LIMIT 50 OFFSET $2
+			)
+		))
+		ORDER BY b.start_time DESC, b.battle_id DESC`, id, (page-1)*50)
+	if err != nil {
+		return EntityBattlesData{}, err
+	}
+	if err := attachConflictBattleListTeams(ctx, db, rows); err != nil {
+		return EntityBattlesData{}, err
+	}
+	return entityConflictDecode[EntityBattlesData](jsonPayload(map[string]any{"battles": rows, "page": page}))
+}
+
 func loadEntityBattles(
 	ctx context.Context,
 	db Database,

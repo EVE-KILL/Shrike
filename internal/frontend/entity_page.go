@@ -124,26 +124,26 @@ type entityRanking struct {
 }
 
 type entityPageView struct {
-	Kind, Tab, Name, Accent, Image, Background, BioHTML string
-	ID                                                  int64
-	ShipGroup                                           int64
-	KillPage, KillLimit                                 int
-	Tabs                                                []entityTab
-	Identity                                            entityIdentity
-	Stats, Recent                                       entityStats
-	Ranking                                             entityRanking
-	HasOldPortrait                                      bool
-	Killlist                                            api.KilllistPage
-	Dashboard                                           api.EntityDashboard
-	TopLeft, TopRight                                   api.EntityTopData
-	History                                             []entityHistoryEntry
-	HistoryQueued                                       bool
-	Achievements                                        []api.EntityAchievement
-	Members                                             api.EntityMembersData
-	Corporations                                        api.EntityCorporationsData
-	Battles                                             api.EntityBattlesData
-	Wars                                                api.EntityWarsData
-	Campaigns                                           api.EntityCampaignsData
+	Kind, Tab, Name, Accent, Image, BioHTML string
+	ID                                      int64
+	ShipGroup                               int64
+	KillPage, KillLimit                     int
+	Tabs                                    []entityTab
+	Identity                                entityIdentity
+	Stats, Recent                           entityStats
+	Ranking                                 entityRanking
+	HasOldPortrait                          bool
+	Killlist                                api.KilllistPage
+	Dashboard                               api.EntityDashboard
+	TopLeft, TopRight                       api.EntityTopData
+	History                                 []entityHistoryEntry
+	HistoryQueued                           bool
+	Achievements                            []api.EntityAchievement
+	Members                                 api.EntityMembersData
+	Corporations                            api.EntityCorporationsData
+	Battles                                 api.EntityBattlesData
+	Wars                                    api.EntityWarsData
+	Campaigns                               api.EntityCampaignsData
 }
 
 type entityHistoryEntry struct {
@@ -254,7 +254,7 @@ func loadEntityPage(ctx context.Context, reader EntityReader, kind string, id in
 	group, groupCtx := errgroup.WithContext(ctx)
 	group.Go(func() error {
 		var err error
-		payload, err = reader.EntityDetail(groupCtx, kind, id)
+		payload, err = reader.EntityProfile(groupCtx, kind, id, tab == "history")
 		return err
 	})
 	if tab == "combined" || tab == "kills" || tab == "losses" {
@@ -267,7 +267,7 @@ func loadEntityPage(ctx context.Context, reader EntityReader, kind string, id in
 	if tab == "dashboard" && kind != "faction" {
 		group.Go(func() error {
 			var err error
-			dashboard, err = reader.EntityDashboard(groupCtx, kind, id, 90)
+			dashboard, err = reader.EntityDashboardForPage(groupCtx, kind, id, 90)
 			return err
 		})
 	}
@@ -395,7 +395,6 @@ func loadEntityPage(ctx context.Context, reader EntityReader, kind string, id in
 		}
 	}
 	view.Image = eveEntityImage(imageKind, imageID, 256)
-	view.Background = eveEntityImage(imageKind, imageID, 1024)
 	if kind == "character" {
 		if born, err := time.Parse(time.RFC3339, view.Identity.Birthday); err == nil {
 			view.HasOldPortrait = born.Before(time.Date(2011, time.January, 18, 0, 0, 0, 0, time.UTC))
@@ -560,7 +559,7 @@ func (s *site) entityDashboardFragment(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "Invalid period", http.StatusBadRequest)
 		return
 	}
-	data, err := s.options.Entities.EntityDashboard(r.Context(), kind, id, days)
+	data, err := s.options.Entities.EntityDashboardForPage(r.Context(), kind, id, days)
 	if err != nil {
 		http.Error(w, "Could not load dashboard", http.StatusServiceUnavailable)
 		return

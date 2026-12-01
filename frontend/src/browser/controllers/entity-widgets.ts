@@ -12,9 +12,16 @@ export class EntityValuableController extends RequestComponent {
   private intent:EntityCategory|undefined
   connect() {this.alive = true;if(this.intent) void this.load(this.intent);else if(!this.element.dataset.loaded) void this.load('kills')}
   private async load(category:EntityCategory) {
-    if(!this.alive) return
-    this.read?.abort();const request = new AbortController();this.read = request;this.intent = category;const content = this.q<HTMLElement>('[data-entity-valuable-content]')
-    content.querySelector('[data-entity-valuable-retry]')?.parentElement?.remove();if(!this.element.dataset.loaded) content.replaceChildren(node('p','','Loading valuable kills…'))
+    if(!this.alive || this.read && this.intent === category) return
+    this.read?.abort()
+    const content = this.q<HTMLElement>('[data-entity-valuable-content]')
+    content.querySelector('[data-entity-valuable-retry]')?.parentElement?.remove()
+    if(this.element.dataset.loaded === category) {
+      this.read = undefined;this.intent = undefined;content.removeAttribute('aria-busy')
+      return
+    }
+    const request = new AbortController();this.read = request;this.intent = category
+    if(!this.element.dataset.loaded) content.replaceChildren(node('p','','Loading valuable kills…'))
     content.setAttribute('aria-busy','true')
     try {
       const {api} = entityIdentity(this.element),params = new URLSearchParams({dataType:'most_valuable_'+category,limit:'8',days:'7'}),entries = readEntityValuable(await this.request<unknown>(api+'/most-valuable?'+params,{signal:request.signal}))

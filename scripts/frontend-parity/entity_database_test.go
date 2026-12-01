@@ -21,7 +21,7 @@ func TestEntityDatabaseRequiresDisposableLocalNameAndReadOnlySessions(t *testing
 
 type missingFixtureEntity struct{ frontend.EntityReader }
 
-func (missingFixtureEntity) EntityDetail(context.Context, string, int64) (map[string]any, error) {
+func (missingFixtureEntity) EntityProfile(context.Context, string, int64, bool) (map[string]any, error) {
 	return nil, nil
 }
 func TestFixtureFactionIdentityDoesNotReplaceOtherMissingEntities(t *testing.T) {
@@ -31,7 +31,7 @@ func TestFixtureFactionIdentityDoesNotReplaceOtherMissingEntities(t *testing.T) 
 		id      int64
 		fixture bool
 	}{{"faction", 500001, true}, {"faction", 500003, true}, {"faction", 999, false}, {"character", 70131, false}} {
-		data, err := reader.EntityDetail(context.Background(), item.kind, item.id)
+		data, err := reader.EntityProfile(context.Background(), item.kind, item.id, false)
 		if err != nil || (data != nil) != item.fixture {
 			t.Fatal("unexpected fixture identity", item.kind, item.id, err)
 		}

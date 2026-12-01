@@ -30,8 +30,9 @@ with TypeScript 7 breaks generation. See Microsoft's
   media embedded by Go. Edit JavaScript in the source project, not this directory.
 
 `site.js` combines the common shell, navigation feedback, account, announcements,
-killmail submission and homepage behavior. Other pages load their feature entry
-points separately. Shared dependencies become generated
+and killmail submission. The homepage and kill-category pages load their live
+feed and filters from `home.js`. Other pages load their own feature entry
+points. Shared dependencies become generated
 chunks, so session state and other module singletons remain shared across page
 widgets. Absolute `/assets/*.js` dynamic imports resolve to source modules during
 building. Page-specific tools such as maps retain lazy loading. The appearance

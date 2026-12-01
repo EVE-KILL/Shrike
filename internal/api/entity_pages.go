@@ -310,15 +310,27 @@ func loadEntityPageDetail(
 	id int64,
 	_ *legacyRequest,
 ) (any, error) {
+	return loadEntityDetail(ctx, opts.DB, kind, id, entityFullDetail)
+}
+
+type entityDetailProjection uint8
+
+const (
+	entityProfileOnly entityDetailProjection = iota
+	entityProfileWithHistory
+	entityFullDetail
+)
+
+func loadEntityDetail(ctx context.Context, db Database, kind string, id int64, projection entityDetailProjection) (any, error) {
 	switch kind {
 	case entityPageCharacter:
-		return loadCharacterPage(ctx, opts.DB, id)
+		return loadCharacterPage(ctx, db, id, projection)
 	case entityPageCorporation:
-		return loadCorporationPage(ctx, opts.DB, id)
+		return loadCorporationPage(ctx, db, id, projection)
 	case entityPageAlliance:
-		return loadAlliancePage(ctx, opts.DB, id)
+		return loadAlliancePage(ctx, db, id)
 	case entityPageFaction:
-		return loadFactionPage(ctx, opts.DB, id)
+		return loadFactionPage(ctx, db, id)
 	default:
 		return nil, apiError(http.StatusBadRequest, "Invalid entity type")
 	}
@@ -417,141 +429,143 @@ func float64OrZero(value any) float64 {
 	return out
 }
 
+const characterTopShipsSQL = `
+	WITH flown AS (
+		SELECT dim_id, SUM(kills)::bigint AS kills
+		FROM stats_breakdowns
+		WHERE entity_type = 0 AND entity_id = $1
+		  AND dim_category = 0 AND period_type = 2
+		GROUP BY dim_id
+		ORDER BY kills DESC
+		LIMIT 10
+	), lost AS (
+		SELECT dim_id, SUM(losses)::bigint AS losses
+		FROM stats_breakdowns
+		WHERE entity_type = 0 AND entity_id = $1
+		  AND dim_category = 1 AND period_type = 2
+		GROUP BY dim_id
+	)
+	SELECT flown.dim_id AS ship_type_id,
+	       COALESCE(t.name, 'Unknown') AS ship_name,
+	       flown.kills, COALESCE(lost.losses, 0)::bigint AS losses
+	FROM flown
+	LEFT JOIN lost USING (dim_id)
+	LEFT JOIN inv_types t ON t.type_id = flown.dim_id
+	ORDER BY flown.kills DESC`
+
+const characterHistorySQL = `
+	SELECT h.record_id, h.corporation_id,
+	       COALESCE(c.name, 'Unknown') AS corporation_name,
+	       COALESCE(c.ticker, '???') AS corporation_ticker,
+	       h.start_date
+	FROM character_corporation_history h
+	LEFT JOIN corporations c
+	  ON c.corporation_id = h.corporation_id
+	WHERE h.character_id = $1
+	ORDER BY h.start_date DESC`
+
+const characterHistoryStatsSQL = `
+	WITH stints AS (
+		SELECT corporation_id, start_date,
+		       LEAD(start_date) OVER (ORDER BY start_date) AS end_date,
+		       ROW_NUMBER() OVER (ORDER BY start_date DESC) AS rn
+		FROM character_corporation_history
+		WHERE character_id = $1
+	), daily AS (
+		SELECT s.rn, COALESCE(SUM(d.kills), 0) AS kills,
+		       COALESCE(SUM(d.losses), 0) AS losses
+		FROM stints s
+		LEFT JOIN stats d
+		  ON d.entity_type = 0 AND d.entity_id = $1
+		 AND d.period_type = 0
+		 AND d.period_start >= GREATEST(
+		   s.start_date::date,
+		   (CURRENT_DATE - INTERVAL '365 days')::date
+		 )
+		 AND d.period_start < COALESCE(
+		   s.end_date::date, CURRENT_DATE + INTERVAL '1 day'
+		 )
+		GROUP BY s.rn
+	), monthly AS (
+		SELECT s.rn, COALESCE(SUM(m.kills), 0) AS kills,
+		       COALESCE(SUM(m.losses), 0) AS losses
+		FROM stints s
+		LEFT JOIN stats m
+		  ON m.entity_type = 0 AND m.entity_id = $1
+		 AND m.period_type = 1
+		 AND m.period_start >= GREATEST(
+		   s.start_date::date,
+		   (CURRENT_DATE - INTERVAL '18 months')::date
+		 )
+		 AND m.period_start < LEAST(
+		   COALESCE(s.end_date::date, CURRENT_DATE + INTERVAL '1 day'),
+		   (CURRENT_DATE - INTERVAL '365 days')::date
+		 )
+		GROUP BY s.rn
+	), yearly AS (
+		SELECT s.rn, COALESCE(SUM(y.kills), 0) AS kills,
+		       COALESCE(SUM(y.losses), 0) AS losses
+		FROM stints s
+		LEFT JOIN stats y
+		  ON y.entity_type = 0 AND y.entity_id = $1
+		 AND y.period_type = 2
+		 AND y.period_start >= s.start_date::date
+		 AND y.period_start < LEAST(
+		   COALESCE(s.end_date::date, CURRENT_DATE + INTERVAL '1 day'),
+		   (CURRENT_DATE - INTERVAL '18 months')::date
+		 )
+		GROUP BY s.rn
+	)
+	SELECT d.rn,
+	       (d.kills + m.kills + y.kills)::bigint AS kills,
+	       (d.losses + m.losses + y.losses)::bigint AS losses
+	FROM daily d
+	JOIN monthly m USING (rn)
+	JOIN yearly y USING (rn)
+	ORDER BY d.rn`
+
 func loadCharacterPage(
 	ctx context.Context,
 	db Database,
 	id int64,
+	projection entityDetailProjection,
 ) (map[string]any, error) {
-	results, err := queryMapsConcurrent(ctx, db,
-		databaseQuery{
-			SQL: `
-				SELECT c.character_id, c.name, c.description,
-				       c.custom_description, c.custom_description_format,
-				       c.birthday, c.gender,
-				       COALESCE(c.security_status, 0)::real AS security_status,
-				       c.title, c.last_active,
-				       c.corporation_id, corp.name AS corporation_name,
-				       corp.ticker AS corporation_ticker, corp.palette,
-				       c.alliance_id, ally.name AS alliance_name,
-				       ally.ticker AS alliance_ticker,
-				       c.faction_id, faction.name AS faction_name,
-				       race.race_name, bloodline.bloodline_name
-				FROM characters c
-				LEFT JOIN corporations corp
-				  ON corp.corporation_id = c.corporation_id
-				LEFT JOIN alliances ally ON ally.alliance_id = c.alliance_id
-				LEFT JOIN factions faction ON faction.faction_id = c.faction_id
-				LEFT JOIN races race ON race.race_id = c.race_id
-				LEFT JOIN bloodlines bloodline
-				  ON bloodline.bloodline_id = c.bloodline_id
-				WHERE c.character_id = $1
-				LIMIT 1`,
-			Args: []any{id},
-		},
-		databaseQuery{SQL: entityPageStatsSQL, Args: []any{entityCharacter, id}},
-		databaseQuery{
-			SQL: `
-				WITH flown AS (
-					SELECT dim_id, SUM(kills)::bigint AS kills
-					FROM stats_breakdowns
-					WHERE entity_type = 0 AND entity_id = $1
-					  AND dim_category = 0 AND period_type = 2
-					GROUP BY dim_id
-					ORDER BY kills DESC
-					LIMIT 10
-				), lost AS (
-					SELECT dim_id, SUM(losses)::bigint AS losses
-					FROM stats_breakdowns
-					WHERE entity_type = 0 AND entity_id = $1
-					  AND dim_category = 1 AND period_type = 2
-					GROUP BY dim_id
-				)
-				SELECT flown.dim_id AS ship_type_id,
-				       COALESCE(t.name, 'Unknown') AS ship_name,
-				       flown.kills, COALESCE(lost.losses, 0)::bigint AS losses
-				FROM flown
-				LEFT JOIN lost USING (dim_id)
-				LEFT JOIN inv_types t ON t.type_id = flown.dim_id
-				ORDER BY flown.kills DESC`,
-			Args: []any{id},
-		},
-		databaseQuery{
-			SQL: `
-				SELECT h.record_id, h.corporation_id,
-				       COALESCE(c.name, 'Unknown') AS corporation_name,
-				       COALESCE(c.ticker, '???') AS corporation_ticker,
-				       h.start_date
-				FROM character_corporation_history h
-				LEFT JOIN corporations c
-				  ON c.corporation_id = h.corporation_id
-				WHERE h.character_id = $1
-				ORDER BY h.start_date DESC`,
-			Args: []any{id},
-		},
-		databaseQuery{
-			SQL: `
-				WITH stints AS (
-					SELECT corporation_id, start_date,
-					       LEAD(start_date) OVER (ORDER BY start_date) AS end_date,
-					       ROW_NUMBER() OVER (ORDER BY start_date DESC) AS rn
-					FROM character_corporation_history
-					WHERE character_id = $1
-				), daily AS (
-					SELECT s.rn, COALESCE(SUM(d.kills), 0) AS kills,
-					       COALESCE(SUM(d.losses), 0) AS losses
-					FROM stints s
-					LEFT JOIN stats d
-					  ON d.entity_type = 0 AND d.entity_id = $1
-					 AND d.period_type = 0
-					 AND d.period_start >= GREATEST(
-					   s.start_date::date,
-					   (CURRENT_DATE - INTERVAL '365 days')::date
-					 )
-					 AND d.period_start < COALESCE(
-					   s.end_date::date, CURRENT_DATE + INTERVAL '1 day'
-					 )
-					GROUP BY s.rn
-				), monthly AS (
-					SELECT s.rn, COALESCE(SUM(m.kills), 0) AS kills,
-					       COALESCE(SUM(m.losses), 0) AS losses
-					FROM stints s
-					LEFT JOIN stats m
-					  ON m.entity_type = 0 AND m.entity_id = $1
-					 AND m.period_type = 1
-					 AND m.period_start >= GREATEST(
-					   s.start_date::date,
-					   (CURRENT_DATE - INTERVAL '18 months')::date
-					 )
-					 AND m.period_start < LEAST(
-					   COALESCE(s.end_date::date, CURRENT_DATE + INTERVAL '1 day'),
-					   (CURRENT_DATE - INTERVAL '365 days')::date
-					 )
-					GROUP BY s.rn
-				), yearly AS (
-					SELECT s.rn, COALESCE(SUM(y.kills), 0) AS kills,
-					       COALESCE(SUM(y.losses), 0) AS losses
-					FROM stints s
-					LEFT JOIN stats y
-					  ON y.entity_type = 0 AND y.entity_id = $1
-					 AND y.period_type = 2
-					 AND y.period_start >= s.start_date::date
-					 AND y.period_start < LEAST(
-					   COALESCE(s.end_date::date, CURRENT_DATE + INTERVAL '1 day'),
-					   (CURRENT_DATE - INTERVAL '18 months')::date
-					 )
-					GROUP BY s.rn
-				)
-				SELECT d.rn,
-				       (d.kills + m.kills + y.kills)::bigint AS kills,
-				       (d.losses + m.losses + y.losses)::bigint AS losses
-				FROM daily d
-				JOIN monthly m USING (rn)
-				JOIN yearly y USING (rn)
-				ORDER BY d.rn`,
-			Args: []any{id},
-		},
-		databaseQuery{SQL: entityPageRankingSQL, Args: []any{entityCharacter, id}},
-	)
+	queries := []databaseQuery{
+		{SQL: `
+			SELECT c.character_id, c.name, c.description,
+			       c.custom_description, c.custom_description_format,
+			       c.birthday, c.gender,
+			       COALESCE(c.security_status, 0)::real AS security_status,
+			       c.title, c.last_active,
+			       c.corporation_id, corp.name AS corporation_name,
+			       corp.ticker AS corporation_ticker, corp.palette,
+			       c.alliance_id, ally.name AS alliance_name,
+			       ally.ticker AS alliance_ticker,
+			       c.faction_id, faction.name AS faction_name,
+			       race.race_name, bloodline.bloodline_name
+			FROM characters c
+			LEFT JOIN corporations corp
+			  ON corp.corporation_id = c.corporation_id
+			LEFT JOIN alliances ally ON ally.alliance_id = c.alliance_id
+			LEFT JOIN factions faction ON faction.faction_id = c.faction_id
+			LEFT JOIN races race ON race.race_id = c.race_id
+			LEFT JOIN bloodlines bloodline
+			  ON bloodline.bloodline_id = c.bloodline_id
+			WHERE c.character_id = $1
+			LIMIT 1`, Args: []any{id}},
+		{SQL: entityPageStatsSQL, Args: []any{entityCharacter, id}},
+		{SQL: entityPageRankingSQL, Args: []any{entityCharacter, id}},
+	}
+	if projection != entityProfileOnly {
+		queries = append(queries,
+			databaseQuery{SQL: characterHistorySQL, Args: []any{id}},
+			databaseQuery{SQL: characterHistoryStatsSQL, Args: []any{id}},
+		)
+	}
+	if projection == entityFullDetail {
+		queries = append(queries, databaseQuery{SQL: characterTopShipsSQL, Args: []any{id}})
+	}
+	results, err := queryMapsConcurrent(ctx, db, queries...)
 	if err != nil {
 		return nil, err
 	}
@@ -565,75 +579,78 @@ func loadCharacterPage(
 	)
 
 	stats := firstOrEmpty(results[1])
-	topShips := nonNilEntityPageRows(results[2])
-	history := nonNilEntityPageRows(results[3])
-	stints := make(map[int64]map[string]any, len(results[4]))
-	for _, row := range results[4] {
-		stints[int64OrZero(row["rn"])] = row
+	detail := map[string]any{
+		"character":   character,
+		"stats":       entityDetailStats(stats, true),
+		"recentStats": entityRecentStats(stats),
+		"rankings":    entityPageRankings(results[2]),
 	}
-	for i, row := range history {
-		stint := stints[int64(i+1)]
-		row["kills"] = int64OrZero(stint["kills"])
-		row["losses"] = int64OrZero(stint["losses"])
-		delete(row, "record_id")
+	if projection != entityProfileOnly {
+		history := nonNilEntityPageRows(results[3])
+		stints := make(map[int64]map[string]any, len(results[4]))
+		for _, row := range results[4] {
+			stints[int64OrZero(row["rn"])] = row
+		}
+		for i, row := range history {
+			stint := stints[int64(i+1)]
+			row["kills"] = int64OrZero(stint["kills"])
+			row["losses"] = int64OrZero(stint["losses"])
+			delete(row, "record_id")
+		}
+		detail["corporationHistoryQueued"] = len(history) == 0
+		detail["corporationHistory"] = history
 	}
-
-	return map[string]any{
-		"character":                character,
-		"stats":                    entityDetailStats(stats, true),
-		"recentStats":              entityRecentStats(stats),
-		"topShips":                 topShips,
-		"corporationHistoryQueued": len(history) == 0,
-		"corporationHistory":       history,
-		"rankings":                 entityPageRankings(results[5]),
-	}, nil
+	if projection == entityFullDetail {
+		detail["topShips"] = nonNilEntityPageRows(results[5])
+	}
+	return detail, nil
 }
+
+const corporationHistorySQL = `
+	SELECT h.alliance_id,
+	       CASE WHEN h.alliance_id IS NULL THEN NULL
+	            ELSE COALESCE(a.name, 'Unknown') END AS alliance_name,
+	       a.ticker AS alliance_ticker, h.start_date
+	FROM corporation_alliance_history h
+	LEFT JOIN alliances a ON a.alliance_id = h.alliance_id
+	WHERE h.corporation_id = $1
+	ORDER BY h.start_date DESC`
 
 func loadCorporationPage(
 	ctx context.Context,
 	db Database,
 	id int64,
+	projection entityDetailProjection,
 ) (map[string]any, error) {
-	results, err := queryMapsConcurrent(ctx, db,
-		databaseQuery{
-			SQL: `
-				SELECT c.corporation_id, c.name, c.ticker, c.description,
-				       c.custom_description, c.custom_description_format,
-				       c.date_founded, c.url,
-				       COALESCE(c.member_count, 0)::int AS member_count,
-				       COALESCE(c.tax_rate, 0)::real AS tax_rate,
-				       c.lp_tax_rate, COALESCE(c.war_eligible, false) AS war_eligible,
-				       c.friendly_fire, c.state, c.type, c.palette,
-				       c.ceo_id, ceo.name AS ceo_name,
-				       c.creator_id, creator.name AS creator_name,
-				       c.alliance_id, ally.name AS alliance_name,
-				       ally.ticker AS alliance_ticker,
-				       c.faction_id, faction.name AS faction_name
-				FROM corporations c
-				LEFT JOIN characters ceo ON ceo.character_id = c.ceo_id
-				LEFT JOIN characters creator
-				  ON creator.character_id = c.creator_id
-				LEFT JOIN alliances ally ON ally.alliance_id = c.alliance_id
-				LEFT JOIN factions faction ON faction.faction_id = c.faction_id
-				WHERE c.corporation_id = $1
-				LIMIT 1`,
-			Args: []any{id},
-		},
-		databaseQuery{SQL: entityPageStatsSQL, Args: []any{entityCorporation, id}},
-		databaseQuery{
-			SQL: `
-				SELECT h.alliance_id,
-				       CASE WHEN h.alliance_id IS NULL THEN NULL
-				            ELSE COALESCE(a.name, 'Unknown') END AS alliance_name,
-				       a.ticker AS alliance_ticker, h.start_date
-				FROM corporation_alliance_history h
-				LEFT JOIN alliances a ON a.alliance_id = h.alliance_id
-				WHERE h.corporation_id = $1
-				ORDER BY h.start_date DESC`,
-			Args: []any{id},
-		},
-		databaseQuery{SQL: entityPageRankingSQL, Args: []any{entityCorporation, id}},
-	)
+	queries := []databaseQuery{
+		{SQL: `
+			SELECT c.corporation_id, c.name, c.ticker, c.description,
+			       c.custom_description, c.custom_description_format,
+			       c.date_founded, c.url,
+			       COALESCE(c.member_count, 0)::int AS member_count,
+			       COALESCE(c.tax_rate, 0)::real AS tax_rate,
+			       c.lp_tax_rate, COALESCE(c.war_eligible, false) AS war_eligible,
+			       c.friendly_fire, c.state, c.type, c.palette,
+			       c.ceo_id, ceo.name AS ceo_name,
+			       c.creator_id, creator.name AS creator_name,
+			       c.alliance_id, ally.name AS alliance_name,
+			       ally.ticker AS alliance_ticker,
+			       c.faction_id, faction.name AS faction_name
+			FROM corporations c
+			LEFT JOIN characters ceo ON ceo.character_id = c.ceo_id
+			LEFT JOIN characters creator
+			  ON creator.character_id = c.creator_id
+			LEFT JOIN alliances ally ON ally.alliance_id = c.alliance_id
+			LEFT JOIN factions faction ON faction.faction_id = c.faction_id
+			WHERE c.corporation_id = $1
+			LIMIT 1`, Args: []any{id}},
+		{SQL: entityPageStatsSQL, Args: []any{entityCorporation, id}},
+		{SQL: entityPageRankingSQL, Args: []any{entityCorporation, id}},
+	}
+	if projection != entityProfileOnly {
+		queries = append(queries, databaseQuery{SQL: corporationHistorySQL, Args: []any{id}})
+	}
+	results, err := queryMapsConcurrent(ctx, db, queries...)
 	if err != nil {
 		return nil, err
 	}
@@ -646,13 +663,16 @@ func loadCorporationPage(
 		stringOrEmpty(corporation["custom_description_format"]),
 	)
 	stats := firstOrEmpty(results[1])
-	return map[string]any{
-		"corporation":     corporation,
-		"stats":           entityDetailStats(stats, false),
-		"recentStats":     entityRecentStats(stats),
-		"allianceHistory": nonNilEntityPageRows(results[2]),
-		"rankings":        entityPageRankings(results[3]),
-	}, nil
+	detail := map[string]any{
+		"corporation": corporation,
+		"stats":       entityDetailStats(stats, false),
+		"recentStats": entityRecentStats(stats),
+		"rankings":    entityPageRankings(results[2]),
+	}
+	if projection != entityProfileOnly {
+		detail["allianceHistory"] = nonNilEntityPageRows(results[3])
+	}
+	return detail, nil
 }
 
 func loadAlliancePage(

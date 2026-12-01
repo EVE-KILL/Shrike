@@ -67,6 +67,24 @@ func registerConflictBattleRoutes(a huma.API, opts Options) {
 	}, 2*time.Minute, killmailBattleHandler(opts))
 }
 
+const conflictBattleCardColumns = `
+	b.battle_id, b.solar_system_id,
+	system.system_name AS solar_system_name,
+	system.security AS solar_system_security,
+	b.region_id, region.name AS region_name,
+	b.start_time, b.end_time,
+	COALESCE(b.duration_minutes, 0)::int AS duration_minutes,
+	COALESCE(b.kill_count, 0)::int AS kill_count,
+	COALESCE(b.total_isk_destroyed, 0)::double precision
+	    AS total_isk_destroyed,
+	COALESCE(b.is_multi_party, false) AS is_multi_party,
+	COALESCE(b.is_custom, false) AS is_custom`
+
+const conflictBattleLocationJoins = `
+	LEFT JOIN solar_systems system
+	  ON system.solar_system_id = b.solar_system_id
+	LEFT JOIN regions region ON region.region_id = b.region_id`
+
 func conflictBattlesHandler(opts Options) legacyHandler {
 	return readConflictBattles(opts, true)
 }
@@ -270,21 +288,9 @@ func readConflictBattles(opts Options, includeYears bool) legacyHandler {
 		}
 		args = append(args, limit, (page-1)*limit)
 		rows, err := queryMaps(ctx, opts.DB, `
-			SELECT b.battle_id, b.solar_system_id,
-			       system.system_name AS solar_system_name,
-			       system.security AS solar_system_security,
-			       b.region_id, region.name AS region_name,
-			       b.start_time, b.end_time,
-			       COALESCE(b.duration_minutes, 0)::int AS duration_minutes,
-			       COALESCE(b.kill_count, 0)::int AS kill_count,
-			       COALESCE(b.total_isk_destroyed, 0)::double precision
-			           AS total_isk_destroyed,
-			       COALESCE(b.is_multi_party, false) AS is_multi_party,
-			       COALESCE(b.is_custom, false) AS is_custom
+			SELECT `+conflictBattleCardColumns+`
 			FROM battles b
-			LEFT JOIN solar_systems system
-			  ON system.solar_system_id = b.solar_system_id
-			LEFT JOIN regions region ON region.region_id = b.region_id
+			`+conflictBattleLocationJoins+`
 			WHERE `+strings.Join(where, " AND ")+`
 			ORDER BY b.start_time DESC, b.battle_id DESC
 			LIMIT $`+strconv.Itoa(len(args)-1)+`
