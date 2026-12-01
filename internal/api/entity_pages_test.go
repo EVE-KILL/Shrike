@@ -186,32 +186,6 @@ func TestEntityKilllistScopeExpandsBoundForNumberedPage(t *testing.T) {
 	}
 }
 
-func TestEntityKilllistFactionScopeUsesBoundedSemiJoin(t *testing.T) {
-	config := entityKilllistConfigs[entityPageFaction]
-	if config.EntityType != entityFaction {
-		t.Fatalf("faction entity type = %d, want %d", config.EntityType, entityFaction)
-	}
-	plan := buildEntityKilllistScopePlan(
-		config, "kills", 500001, 50, 0, 0, 0,
-	)
-
-	for _, fragment := range []string{
-		"FROM killmails k",
-		"EXISTS (",
-		"actor.killmail_id = k.killmail_id",
-		"actor.faction_id = $1",
-		"ORDER BY k.killmail_id DESC",
-		"LIMIT $2",
-	} {
-		if !strings.Contains(plan.SQL, fragment) {
-			t.Errorf("faction scope missing %q:\n%s", fragment, plan.SQL)
-		}
-	}
-	if strings.Contains(plan.SQL, "SELECT DISTINCT ON") {
-		t.Fatalf("faction scope restored the unindexed attacker sort:\n%s", plan.SQL)
-	}
-}
-
 func TestRenderEntityBioPreservesUsefulMarkupWithoutForwardingHTML(t *testing.T) {
 	got, ok := renderEntityBio(
 		"Hello **pilot**. [Board](https://example.com/?a=1&b=2)\n\n<script>alert(1)</script>",

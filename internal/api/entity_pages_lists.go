@@ -511,13 +511,7 @@ func buildEntityKilllistScopePlan(
 	args := []any{id}
 	lossConditions := []string{fmt.Sprintf("k.%s = $1", config.Victim)}
 	attackConditions := []string{fmt.Sprintf("actor.%s = $1", config.Attacker)}
-	factionAttackConditions := []string{fmt.Sprintf(`
-		EXISTS (
-			SELECT 1
-			FROM killmail_attackers actor
-			WHERE actor.killmail_id = k.killmail_id
-			  AND actor.%s = $1
-		)`, config.Attacker)}
+	factionCursor, factionShipGroup := "", ""
 	if shipGroup != 0 {
 		args = append(args, shipGroup)
 		parameter := fmt.Sprintf("$%d", len(args))
@@ -525,17 +519,13 @@ func buildEntityKilllistScopePlan(
 		attackConditions = append(
 			attackConditions, "actor_k.victim_ship_group_id = "+parameter,
 		)
-		factionAttackConditions = append(
-			factionAttackConditions, "k.victim_ship_group_id = "+parameter,
-		)
+		factionShipGroup = "AND k.victim_ship_group_id = " + parameter
 	}
 	if after != 0 {
 		args = append(args, after)
 		parameter := fmt.Sprintf("$%d", len(args))
 		lossConditions = append(lossConditions, "k.killmail_id < "+parameter)
-		factionAttackConditions = append(
-			factionAttackConditions, "k.killmail_id < "+parameter,
-		)
+		factionCursor = "AND actor.killmail_id < " + parameter
 		attackConditions = append(attackConditions, fmt.Sprintf(`
 			(actor.killmail_time < (
 				SELECT killmail_time FROM killmails WHERE killmail_id = %[1]s
@@ -570,18 +560,24 @@ func buildEntityKilllistScopePlan(
 	)
 	attackScope := ""
 	if config.Attacker == "faction_id" {
-		// Unlike character/corporation/alliance, attacker factions have no
-		// faction+time index. Walk the newest killmails and probe their indexed
-		// attacker rows instead; the semi-join stops as soon as the page is full.
+		// Stream distinct IDs from the faction range. The lateral point lookup
+		// prevents a generic plan from walking the entire killmails index when
+		// a rare faction has fewer matches than the requested page.
 		attackScope = fmt.Sprintf(`
-			SELECT k.killmail_id, k.killmail_time
-			FROM killmails k
-			WHERE %s
-			ORDER BY k.killmail_id DESC
-			LIMIT $%d`,
-			strings.Join(factionAttackConditions, " AND "),
-			branchLimitParameter,
-		)
+			SELECT matches.killmail_id, parent.killmail_time
+			FROM (
+				SELECT DISTINCT actor.killmail_id
+				FROM killmail_attackers actor
+				WHERE actor.faction_id = $1 %s
+				ORDER BY actor.killmail_id DESC
+			) matches
+			JOIN LATERAL (
+				SELECT k.killmail_time FROM killmails k
+				WHERE k.killmail_id = matches.killmail_id %s
+				LIMIT 1
+			) parent ON true
+			ORDER BY matches.killmail_id DESC
+			LIMIT $%d`, factionCursor, factionShipGroup, branchLimitParameter)
 	} else {
 		attackScope = fmt.Sprintf(`
 			SELECT DISTINCT ON (actor.killmail_time, actor.killmail_id)

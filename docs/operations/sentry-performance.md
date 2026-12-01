@@ -284,3 +284,27 @@ is empty in the initial post-rollout sample; this is a short observation window,
 not proof against future failures. M/N request timeouts and H/J infrastructure
 timeouts remain open for observation. C/D/F retain their documented bounded
 performance signals. No schema migration was needed.
+
+## 2026-12-01
+
+Two November production deadline events occurred on the kill lists for factions
+500017 and 500018. The sampled timeout trace for 500018 contains no SQL spans.
+A separate read-only plan on the configured database showed a backward merge
+semi-join across the killmail and attacker primary keys. PostgreSQL estimated
+96.6 million killmails and 446.7 million attackers. Its statistics put about
+9.6% of attackers in a faction. [SHRIKE-N](https://eve-kill.sentry.io/issues/153775860/)
+and [SHRIKE-25](https://eve-kill.sentry.io/issues/163313766/).
+
+Migration 35 builds a partial faction/killmail-ID index concurrently. The query
+streams distinct matching IDs and looks up each parent before applying the page
+limit. This preserves sparse results, cursor order and ship-group filtering.
+Allow for a scan of the attacker table during the index build. The migration
+checks the index is ready and valid before advancing the migration ledger.
+
+On a local PostgreSQL 18.6 fixture of 180,000 killmails and 540,000 attackers,
+a rare faction matched 35 older kills with two matching attackers each. With
+a generic prepared plan and a 51-row limit, three warm runs of the original
+scope took 1,104–1,339 ms and hit 543,610 shared buffers each. The new scope
+and index took 0.12–3.68 ms and hit 143 buffers each. These timings cover the
+ID selection and parent lookup on the fixture. Production latency after rollout
+requires a new sample.
