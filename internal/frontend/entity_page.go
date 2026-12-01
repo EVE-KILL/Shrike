@@ -124,26 +124,26 @@ type entityRanking struct {
 }
 
 type entityPageView struct {
-	Kind, Tab, Name, Accent, Image, BioHTML string
-	ID                                      int64
-	ShipGroup                               int64
-	KillPage, KillLimit                     int
-	Tabs                                    []entityTab
-	Identity                                entityIdentity
-	Stats, Recent                           entityStats
-	Ranking                                 entityRanking
-	HasOldPortrait                          bool
-	Killlist                                api.KilllistPage
-	Dashboard                               api.EntityDashboard
-	TopLeft, TopRight                       api.EntityTopData
-	History                                 []entityHistoryEntry
-	HistoryQueued                           bool
-	Achievements                            []api.EntityAchievement
-	Members                                 api.EntityMembersData
-	Corporations                            api.EntityCorporationsData
-	Battles                                 api.EntityBattlesData
-	Wars                                    api.EntityWarsData
-	Campaigns                               api.EntityCampaignsData
+	Kind, Tab, Name, Accent, Image string
+	ID                             int64
+	ShipGroup                      int64
+	KillPage, KillLimit            int
+	Tabs                           []entityTab
+	Identity                       entityIdentity
+	Stats, Recent                  entityStats
+	Ranking                        entityRanking
+	HasOldPortrait                 bool
+	Killlist                       api.KilllistPage
+	Dashboard                      api.EntityDashboard
+	TopLeft, TopRight              api.EntityTopData
+	History                        []entityHistoryEntry
+	HistoryQueued                  bool
+	Achievements                   []api.EntityAchievement
+	Members                        api.EntityMembersData
+	Corporations                   api.EntityCorporationsData
+	Battles                        api.EntityBattlesData
+	Wars                           api.EntityWarsData
+	Campaigns                      api.EntityCampaignsData
 }
 
 type entityHistoryEntry struct {
@@ -363,7 +363,6 @@ func loadEntityPage(ctx context.Context, reader EntityReader, kind string, id in
 		view.Name += " [" + view.Identity.Ticker + "]"
 	}
 	view.Accent = paletteAccent(view.Identity.Palette)
-	view.BioHTML = entityBioHTML(view.Identity.CustomDescriptionHTML, view.Identity.Description)
 	if tab == "achievements" {
 		sort.SliceStable(view.Achievements, func(i, j int) bool {
 			left, right := view.Achievements[i], view.Achievements[j]
@@ -403,9 +402,7 @@ func loadEntityPage(ctx context.Context, reader EntityReader, kind string, id in
 	return view, nil
 }
 
-func entityPageMetadata(view entityPageView) Metadata {
-	basePath := fmt.Sprintf("/%s/%d", view.Kind, view.ID)
-	path := basePath
+func entityPageText(view entityPageView) (string, string) {
 	title := view.Name
 	if view.Tab != "dashboard" {
 		for _, tab := range view.Tabs {
@@ -414,16 +411,25 @@ func entityPageMetadata(view entityPageView) Metadata {
 				break
 			}
 		}
-		path += "/" + view.Tab
-	}
-	if view.ShipGroup > 0 && (view.Tab == "combined" || view.Tab == "kills" || view.Tab == "losses") {
-		path += "?ship_group=" + strconv.FormatInt(view.ShipGroup, 10)
 	}
 	description := fmt.Sprintf("%s — %s EVE Online combat stats on EVE-KILL.", view.Name, strings.ToLower(view.Kind))
 	if view.Stats.Kills+view.Stats.Losses > 0 {
 		description = fmt.Sprintf("%s — %s EVE Online combat stats: %s kills, %s losses on EVE-KILL.",
 			view.Name, strings.ToLower(view.Kind), fullNumber(float64(view.Stats.Kills)), fullNumber(float64(view.Stats.Losses)))
 	}
+	return title, description
+}
+
+func entityPageMetadata(view entityPageView) Metadata {
+	basePath := fmt.Sprintf("/%s/%d", view.Kind, view.ID)
+	path := basePath
+	if view.Tab != "dashboard" {
+		path += "/" + view.Tab
+	}
+	if view.ShipGroup > 0 && (view.Tab == "combined" || view.Tab == "kills" || view.Tab == "losses") {
+		path += "?ship_group=" + strconv.FormatInt(view.ShipGroup, 10)
+	}
+	title, description := entityPageText(view)
 	crumbs := []map[string]any{{"@type": "ListItem", "position": 1, "name": "Home", "item": canonicalOrigin + "/"},
 		{"@type": "ListItem", "position": 2, "name": view.Name, "item": canonicalOrigin + fmt.Sprintf("/%s/%d", view.Kind, view.ID)}}
 	structured := []any{map[string]any{"@context": "https://schema.org", "@type": "BreadcrumbList", "itemListElement": crumbs}}
@@ -473,7 +479,8 @@ func (s *site) registerEntityPages(mux *http.ServeMux) {
 			if err != nil {
 				return Page{}, err
 			}
-			return Page{Metadata: entityPageMetadata(view), Content: entityPage(view), SharedCacheTTL: 2 * time.Minute}, nil
+			metadata := entityPageMetadata(view)
+			return Page{Metadata: metadata, Content: entityPage(view, metadata), SharedCacheTTL: 2 * time.Minute}, nil
 		}
 		mux.Handle("GET /"+kind+"/{id}", s.pageHandler(load))
 		mux.Handle("GET /"+kind+"/{id}/{tab}", s.pageHandler(load))
@@ -519,7 +526,8 @@ func (s *site) entityTabFragment(w http.ResponseWriter, r *http.Request) {
 		}
 		return
 	}
-	s.renderFragment(w, r, entityMain(view))
+	title, description := entityPageText(view)
+	s.renderFragment(w, r, entityMain(view, title, description))
 }
 
 func (s *site) entityTopFragment(w http.ResponseWriter, r *http.Request) {

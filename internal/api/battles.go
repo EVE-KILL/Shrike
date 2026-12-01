@@ -260,10 +260,14 @@ func loadEntityBattleCards(ctx context.Context, db Database, kind string, id int
 	if err != nil {
 		return EntityBattlesData{}, err
 	}
-	if err := attachConflictBattleListTeams(ctx, db, rows); err != nil {
+	cards, err := entityConflictDecode[EntityBattlesData](jsonPayload(map[string]any{"battles": rows, "page": page}))
+	if err != nil {
 		return EntityBattlesData{}, err
 	}
-	return entityConflictDecode[EntityBattlesData](jsonPayload(map[string]any{"battles": rows, "page": page}))
+	if err := attachEntityBattleCardTeams(ctx, db, cards.Battles); err != nil {
+		return EntityBattlesData{}, err
+	}
+	return cards, nil
 }
 
 func loadEntityBattles(

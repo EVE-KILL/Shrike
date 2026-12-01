@@ -223,28 +223,32 @@ type EntityCorporationsData struct {
 }
 
 type EntityBattleEntry struct {
-	BattleID            int64   `json:"battle_id"`
-	SolarSystemID       int64   `json:"solar_system_id"`
-	SolarSystemName     string  `json:"solar_system_name"`
-	SolarSystemSecurity float64 `json:"solar_system_security"`
-	RegionID            int64   `json:"region_id"`
-	RegionName          string  `json:"region_name"`
-	StartTime           string  `json:"start_time"`
-	DurationMinutes     int64   `json:"duration_minutes"`
-	KillCount           int64   `json:"kill_count"`
-	TotalISKDestroyed   float64 `json:"total_isk_destroyed"`
-	IsMultiParty        bool    `json:"is_multi_party"`
-	Teams               []struct {
-		AllianceCount     int64   `json:"alliance_count"`
-		TotalKills        int64   `json:"total_kills"`
-		TotalISKDestroyed float64 `json:"total_isk_destroyed"`
-		TopAlliances      []struct {
-			AllianceID      int64  `json:"alliance_id"`
-			AllianceName    string `json:"alliance_name"`
-			CorporationID   int64  `json:"corporation_id"`
-			CorporationName string `json:"corporation_name"`
-		} `json:"top_alliances"`
-	} `json:"teams"`
+	BattleID            int64              `json:"battle_id"`
+	SolarSystemID       int64              `json:"solar_system_id"`
+	SolarSystemName     string             `json:"solar_system_name"`
+	SolarSystemSecurity float64            `json:"solar_system_security"`
+	RegionID            int64              `json:"region_id"`
+	RegionName          string             `json:"region_name"`
+	StartTime           string             `json:"start_time"`
+	DurationMinutes     int64              `json:"duration_minutes"`
+	KillCount           int64              `json:"kill_count"`
+	TotalISKDestroyed   float64            `json:"total_isk_destroyed"`
+	IsMultiParty        bool               `json:"is_multi_party"`
+	Teams               []EntityBattleTeam `json:"teams"`
+}
+
+type EntityBattleTeam struct {
+	AllianceCount     int64                      `json:"alliance_count"`
+	TotalKills        int64                      `json:"total_kills"`
+	TotalISKDestroyed float64                    `json:"total_isk_destroyed"`
+	TopAlliances      []EntityBattleOrganization `json:"top_alliances"`
+}
+
+type EntityBattleOrganization struct {
+	AllianceID      int64  `json:"alliance_id"`
+	AllianceName    string `json:"alliance_name"`
+	CorporationID   int64  `json:"corporation_id"`
+	CorporationName string `json:"corporation_name"`
 }
 
 type EntityBattlesData struct {

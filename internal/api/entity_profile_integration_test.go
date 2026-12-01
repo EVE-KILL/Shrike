@@ -73,9 +73,9 @@ func TestEntityCombinedPageEnrichesOrderedDistinctKills(t *testing.T) {
 	ctx, pool := localAPITestPool(t, "shrike_entity_killlist_")
 	_, err := pool.Exec(ctx, `
 		INSERT INTO characters(character_id, name) VALUES (71001, 'Pilot'), (71002, 'Other pilot');
-		INSERT INTO killmails(killmail_id, killmail_hash, killmail_time, victim_character_id, solar_system_id)
+		INSERT INTO killmails(killmail_id, killmail_hash, killmail_time, victim_character_id, victim_ship_group_id, solar_system_id)
 			SELECT id, 'test', '2026-01-01'::timestamptz + (id / 3) * interval '1 minute',
-			       CASE WHEN id % 2 = 0 THEN 71001 ELSE 71002 END, 30000142
+			       CASE WHEN id % 2 = 0 THEN 71001 ELSE 71002 END, CASE WHEN id % 4 = 0 THEN 25 ELSE 26 END, 30000142
 			FROM generate_series(1, 21) id;
 		INSERT INTO killmail_attackers(killmail_id, attacker_index, character_id, final_blow, killmail_time)
 			SELECT killmail_id, 0, 71001, true, killmail_time FROM killmails;
@@ -108,6 +108,17 @@ func TestEntityCombinedPageEnrichesOrderedDistinctKills(t *testing.T) {
 		}
 		if result.Kills[tc.n-1].KillmailID != tc.last || ((tc.page == 1) != (result.Cursor != nil)) {
 			t.Fatalf("page %d cursor/end changed: %+v", tc.page, result)
+		}
+	}
+	// The victim-only path already has parent kill rows. Its filters, final
+	// blows and cursors have to match the ID-based combined path.
+	filtered, err := reader.EntityKilllist(ctx, "character", 71001, "losses", 1, 10, new(int64(18)), 25)
+	if err != nil || len(filtered.Kills) != 4 || filtered.HasMore || filtered.Cursor == nil || *filtered.Cursor != 4 {
+		t.Fatalf("filtered losses: %+v, %v", filtered, err)
+	}
+	for i, k := range filtered.Kills {
+		if k.KillmailID != int64(16-4*i) || k.VictimCharacterName != "Pilot" || k.FinalBlowCharacterName != "Pilot" {
+			t.Fatalf("filtered loss %d: %+v", i, k)
 		}
 	}
 }

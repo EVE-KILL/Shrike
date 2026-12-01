@@ -6,7 +6,7 @@ import (
 	"strconv"
 )
 
-templ entityPage(view entityPageView) {
+templ entityPage(view entityPageView, metadata Metadata) {
 	<div class="entity-page" style={ entityHeaderStyle(view) } data-entity-kind={ view.Kind } data-entity-id={ strconv.FormatInt(view.ID, 10) } data-old-portrait={ strconv.FormatBool(view.HasOldPortrait) } data-entity-ready="false" data-controller="entity-navigation" data-action="click->entity-navigation#click error->entity-navigation#imageError:capture resize@window->entity-navigation#reveal popstate@window->entity-navigation#history pagehide@window->entity-navigation#hide pageshow@window->entity-navigation#show">
 		<link rel="stylesheet" href={ assetURL("entity.css") }/>
 		@entityHeader(view)
@@ -35,13 +35,13 @@ templ entityPage(view entityPageView) {
 				<div data-entity-ship-content></div>
 			</details>
 		}
-		@entityMain(view)
+		@entityMain(view, metadata.Title, metadata.Description)
 		<script type="module" src={ assetURL("entity.js") }></script>
 	</div>
 }
 
-templ entityMain(view entityPageView) {
-	<section class="entity-main" data-entity-tab={ view.Tab } data-entity-kind={ view.Kind } data-entity-id={ strconv.FormatInt(view.ID, 10) } data-page-title={ entityPageMetadata(view).Title + " - EVE-KILL.com" } data-page-description={ entityPageMetadata(view).Description } data-controller="entity-content" data-action="entity-activate->entity-content#activate click->entity-content#click input->entity-content#input keydown->entity-content#keydown toggle->entity-content#toggle:capture click@document->entity-content#outside resize@window->entity-content#resize visibilitychange@document->entity-content#visibility pagehide@window->entity-content#hide pageshow@window->entity-content#show">
+templ entityMain(view entityPageView, title, description string) {
+	<section class="entity-main" data-entity-tab={ view.Tab } data-entity-kind={ view.Kind } data-entity-id={ strconv.FormatInt(view.ID, 10) } data-page-title={ title + " - EVE-KILL.com" } data-page-description={ description } data-controller="entity-content" data-action="entity-activate->entity-content#activate click->entity-content#click input->entity-content#input keydown->entity-content#keydown toggle->entity-content#toggle:capture click@document->entity-content#outside resize@window->entity-content#resize visibilitychange@document->entity-content#visibility pagehide@window->entity-content#hide pageshow@window->entity-content#show">
 		if view.Tab == "dashboard" {
 			@entityDashboard(view)
 		} else if view.Tab == "combined" || view.Tab == "kills" || view.Tab == "losses" {
@@ -507,9 +507,10 @@ templ entityDashboard(view entityPageView) {
 					<span>Bio</span>
 				}
 			</h2>
-			if view.BioHTML != "" {
+			{{ bio := entityBioHTML(view.Identity.CustomDescriptionHTML, view.Identity.Description) }}
+			if bio != "" {
 				<div class="entity-bio-content">
-					@templ.Raw(view.BioHTML)
+					@templ.Raw(bio)
 				</div>
 			} else {
 				if view.Kind == "alliance" {

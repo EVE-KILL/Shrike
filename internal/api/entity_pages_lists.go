@@ -550,14 +550,20 @@ func buildEntityKilllistScopePlan(
 	branchLimit := offset + int64(limit) + 1
 	args = append(args, branchLimit)
 	branchLimitParameter := len(args)
-	lossScope := fmt.Sprintf(`
-		SELECT k.killmail_id, k.killmail_time
-		FROM killmails k
+	lossSource := fmt.Sprintf(` FROM killmails k
 		WHERE %s
 		ORDER BY k.killmail_id DESC
 		LIMIT $%d`,
 		strings.Join(lossConditions, " AND "), branchLimitParameter,
 	)
+	plan := entityKilllistScopePlan{Args: args, Order: order, Offset: offset, Numbered: numbered}
+	if role == "losses" && offset == 0 {
+		// Victim filtering already reads the parent rows. Carry the bounded
+		// page forward without looking up every killmail a second time.
+		plan.SQL = "SELECT k.*" + lossSource
+		return plan
+	}
+	lossScope := "SELECT k.killmail_id, k.killmail_time" + lossSource
 	attackScope := ""
 	if config.Attacker == "faction_id" {
 		// Stream distinct IDs from the faction range. The lateral point lookup
@@ -603,9 +609,8 @@ func buildEntityKilllistScopePlan(
 			UNION
 			(%s)`, lossScope, attackScope)
 	}
-	return entityKilllistScopePlan{
-		SQL: scope, Args: args, Order: order, Offset: offset, Numbered: numbered,
-	}
+	plan.SQL = "WITH scoped AS MATERIALIZED (" + scope + ") SELECT k.* FROM scoped JOIN killmails k USING (killmail_id)"
+	return plan
 }
 
 func loadEntityPageKilllist(
@@ -638,10 +643,9 @@ func loadEntityPageKilllist(
 	// Select the ordered page before resolving names and final blows. Combined
 	// roles and deeper offsets can produce many more candidates than we display.
 	killSQL := fmt.Sprintf(`
-		WITH scoped AS MATERIALIZED (%s), page AS (
+		WITH page AS (
 			SELECT k.*
-			FROM scoped
-			JOIN killmails k USING (killmail_id)
+			FROM (%s) k
 			ORDER BY %s
 			LIMIT $%d OFFSET $%d
 		)
