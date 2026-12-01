@@ -156,7 +156,7 @@ dev: build-dogma
 	PORT=$(DEV_PORT) ./scripts/dev.sh
 
 .PHONY: test
-test:
+test: build-dogma
 	go test ./...
 
 .PHONY: vet

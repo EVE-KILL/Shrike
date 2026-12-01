@@ -30,7 +30,7 @@ pre-commit:
     # introduced by the staged change until that baseline has been retired.
     - name: golangci lint
       glob: "*.go"
-      run: golangci-lint run --new-from-rev=HEAD --timeout=5m ./...
+      run: golangci-lint run --allow-serial-runners --new-from-rev=HEAD --timeout=5m ./...
 
     - name: build
       glob:
@@ -43,7 +43,7 @@ pre-commit:
       glob:
         - "*.go"
         - "migrations/*.sql"
-      run: go test ./...
+      run: make test
 
     # Frontend unit tests and type checking run before a web change can be
     # committed. CI repeats them because hooks can be bypassed or absent.
@@ -100,7 +100,7 @@ pre-push:
       # A hard failure here rather than a rewrite: by push time, unformatted
       # code means something bypassed the pre-commit hook.
       run: |
-        unformatted=$(gofmt -l .)
+        unformatted=$(git ls-files -z -- '*.go' | xargs -0 gofmt -l) || exit 1
         if [ -n "$unformatted" ]; then
           echo "Not gofmt'd:"; echo "$unformatted" | sed 's/^/    /'
           exit 1
@@ -110,7 +110,7 @@ pre-push:
       run: go vet ./...
 
     - name: tests
-      run: go test ./...
+      run: make test
 
     - name: native fitting engine
       run: |
