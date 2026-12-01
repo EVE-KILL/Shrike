@@ -284,11 +284,6 @@
       "sha256": "e8bbddb1756f01396a65d7cf4a3c229dbee3d9279e4ade203c4a2e4d05ef454c"
     },
     {
-      "path": "chunks/chunk-2FWW3QZV.js",
-      "bytes": 50572,
-      "sha256": "0c9c69979f88c424c960acd1125562d4e7177bc06bf6531bbaf0a373a94e7983"
-    },
-    {
       "path": "chunks/chunk-2LV337LW.js",
       "bytes": 7816,
       "sha256": "f2abc91b5b281cca5a4798614b8944bf8de3aa20420171b97a9308000c82ce27"
@@ -392,6 +387,11 @@
       "path": "chunks/chunk-7WO74BGL.js",
       "bytes": 2444,
       "sha256": "a61436b1d150a9e0deb85d317497024eb70d8ba2605900aed97eef4efd3f625a"
+    },
+    {
+      "path": "chunks/chunk-A3IPZ52Q.js",
+      "bytes": 50572,
+      "sha256": "0c9c69979f88c424c960acd1125562d4e7177bc06bf6531bbaf0a373a94e7983"
     },
     {
       "path": "chunks/chunk-AHH6LKEU.js",
@@ -876,7 +876,7 @@
     {
       "path": "dogma.js",
       "bytes": 234,
-      "sha256": "663ac7e0d7a89963136ba293e8b8ccc63929bad156e47ae9096edd9c584a7336"
+      "sha256": "fb9df11bf4feabfc9b7af5878baad5e63fcfecf59fbbaac9c38cbf6005a0e5d4"
     },
     {
       "path": "domain-page.js",
@@ -946,7 +946,7 @@
     {
       "path": "fit-editor.js",
       "bytes": 69067,
-      "sha256": "005b73ba8303b1db3f1800916cea14544c5e16711b8597b760c85706fb4d4400"
+      "sha256": "56d015a789b0472b9006e4f39ff17b29f2758f6aa25d10597fcbc83ed6956683"
     },
     {
       "path": "fit-eft.js",
