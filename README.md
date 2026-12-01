@@ -7,9 +7,11 @@ matching Rust WASM engine in the browser. The runtime needs no JavaScript server
 
 ## Quick start
 
+If you already have local PostgreSQL 18 data, [upgrade the development database](docs/operations/development.md#upgrade-local-postgresql-18-data) before starting PostgreSQL 19.
+
 ```sh
 cp .env.example .env
-docker compose up -d          # postgres 18.3, valkey, memgraph
+docker compose up -d          # PostgreSQL, Valkey, Memgraph
 npm --prefix frontend ci --ignore-scripts
 make build                    # builds browser assets and symlinks bin/ek
 ./bin/shrike doctor

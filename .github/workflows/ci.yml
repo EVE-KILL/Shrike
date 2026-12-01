@@ -127,7 +127,7 @@ jobs:
 
     services:
       postgres:
-        image: postgres:18.4
+        image: postgres:19.0
         env:
           POSTGRES_USER: shrike_ci
           POSTGRES_PASSWORD: shrike_ci
@@ -135,7 +135,7 @@ jobs:
         ports:
           - 5432:5432
         options: >-
-          --health-cmd "pg_isready -U shrike_ci -d shrike_ci"
+          --health-cmd "pg_isready -h 127.0.0.1 -U shrike_ci -d shrike_ci"
           --health-interval 5s
           --health-timeout 5s
           --health-retries 20
