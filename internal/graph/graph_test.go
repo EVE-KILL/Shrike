@@ -110,9 +110,10 @@ func TestIngestIsIdempotentAndPreservesNewestAffiliation(t *testing.T) {
 		t.Fatal(err)
 	}
 
+	now := time.Now().UTC().Truncate(time.Second)
 	newer := Killmail{
 		KillmailID:    200,
-		KillmailTime:  time.Date(2026, 8, 30, 12, 0, 0, 0, time.UTC),
+		KillmailTime:  now.Add(-time.Hour),
 		SolarSystemID: 30_000_001,
 		Characters: []Character{
 			{ID: 10, CorporationID: 100, AllianceID: 1000},
@@ -237,7 +238,7 @@ func TestIngestIsIdempotentAndPreservesNewestAffiliation(t *testing.T) {
 
 	stale := Killmail{
 		KillmailID:   100,
-		KillmailTime: time.Now().UTC().AddDate(0, 0, -RetentionDays-1),
+		KillmailTime: now.AddDate(0, 0, -RetentionDays-1),
 		Characters: []Character{
 			{ID: 40, CorporationID: 400, AllianceID: 4000},
 			{ID: 50, CorporationID: 500, AllianceID: 5000},
