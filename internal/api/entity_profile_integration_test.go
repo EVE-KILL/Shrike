@@ -1,9 +1,9 @@
 package api
 
 import (
+	"bytes"
 	"encoding/json"
 	"net/url"
-	"reflect"
 	"testing"
 )
 
@@ -154,9 +154,23 @@ func TestEntityCombinedPageEnrichesOrderedDistinctKills(t *testing.T) {
 	}
 	publicReads := db.count.Swap(0)
 	page, err := NewHomepageReader(db).EntityKilllist(ctx, "character", 71001, "combined", 1, 10, nil, 0)
-	if err != nil || !reflect.DeepEqual(expected, page) || publicReads != db.count.Load()+1 {
-		t.Fatalf("HTML/public killlist mismatch or unexpected query counts: %v; reads %d/%d; pages %+v/%+v", err, db.count.Load(), publicReads, page, expected)
+	if err != nil {
+		t.Fatal(err)
 	}
+	if publicReads != db.count.Load()+1 {
+		t.Fatalf("HTML/public query counts: %d/%d", db.count.Load(), publicReads)
+	}
+	// A zero-offset pgx timestamp can use time.Local while its JSON
+	// round-trip uses time.UTC. Compare the actual wire representation.
+	wantJSON, err := json.Marshal(expected)
+	if err != nil {
+		t.Fatal(err)
+	}
+	gotJSON, err := json.Marshal(page)
+	if err != nil || !bytes.Equal(gotJSON, wantJSON) {
+		t.Fatalf("HTML killlist projection: %s (%v); want %s", gotJSON, err, wantJSON)
+	}
+
 	for _, tc := range []struct {
 		page        int
 		after       *int64
