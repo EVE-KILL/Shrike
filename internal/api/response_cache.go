@@ -478,18 +478,21 @@ func (c *responseLRU) Get(
 		return cachedResponse{}, false
 	}
 	c.mu.Lock()
-	defer c.mu.Unlock()
-
 	element, ok := c.items[key]
 	if !ok {
+		c.mu.Unlock()
 		return cachedResponse{}, false
 	}
 	entry := element.Value.(*responseLRUEntry)
 	if !now.Before(entry.expiresAt) {
 		c.remove(element)
+		c.mu.Unlock()
 		return cachedResponse{}, false
 	}
 	c.order.MoveToFront(element)
+	c.mu.Unlock()
+	// Put replaces entries. This body stays immutable even if it is evicted
+	// while we copy it for the caller.
 	return cloneCachedResponse(entry.response), true
 }
 
@@ -502,8 +505,10 @@ func (c *responseLRU) Put(
 	if c == nil || c.maxBytes <= 0 || ttl <= 0 {
 		return
 	}
-	cloned := cloneCachedResponse(response)
-	size := cachedResponseSize(key, cloned)
+	size := cachedResponseSize(key, response)
+	if size <= c.maxBytes {
+		response = cloneCachedResponse(response)
+	}
 
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -516,7 +521,7 @@ func (c *responseLRU) Put(
 	}
 	entry := &responseLRUEntry{
 		key:       key,
-		response:  cloned,
+		response:  response,
 		expiresAt: now.Add(ttl),
 		bytes:     size,
 	}

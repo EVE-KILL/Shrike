@@ -298,3 +298,35 @@ func TestResponseCacheDeleteMatchingInvalidatesBothTiers(t *testing.T) {
 		t.Fatalf("L2 invalidations = %d, want 1", shared.deletes)
 	}
 }
+
+func TestResponseLRUReplacementAndBodyOwnership(t *testing.T) {
+	cache := newResponseLRU(16)
+	now := time.Now()
+	key := "key"
+	body := []byte("first")
+	cache.Put(key, cachedResponse{Body: body}, time.Minute, now)
+	body[0] = 'x'
+	first, ok := cache.Get(key, now)
+	if !ok || string(first.Body) != "first" {
+		t.Fatal("cache retained the caller's mutable buffer")
+	}
+	first.Body[0] = 'y'
+	second, ok := cache.Get(key, now)
+	if !ok || string(second.Body) != "first" {
+		t.Fatal("cache exposed its own buffer")
+	}
+	cache.Put(key, cachedResponse{Body: make([]byte, 17)}, time.Minute, now)
+	if _, ok := cache.Get(key, now); ok {
+		t.Fatal("oversized replacement left the old response in cache")
+	}
+}
+
+func BenchmarkResponseLRUOversizedReplacement(b *testing.B) {
+	cache := newResponseLRU(1 << 20)
+	body := cachedResponse{Body: make([]byte, 2<<20)}
+	now := time.Now()
+	b.ReportAllocs()
+	for b.Loop() {
+		cache.Put("response", body, time.Minute, now)
+	}
+}
