@@ -48,6 +48,7 @@ type Options struct {
 }
 
 type BattleReportReader interface {
+	KillmailBattleSummary(ctx context.Context, killmailID int64) (api.DetectedBattleSummary, error)
 	BattleReport(ctx context.Context, id int64) (api.PreparedBattleReport, error)
 	BattleReportWithEvents(ctx context.Context, id int64) (api.PreparedBattleReport, error)
 	BattleLosses(ctx context.Context, id, killmailID int64) ([]battle.ReportLoss, error)

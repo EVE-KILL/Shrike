@@ -1,6 +1,7 @@
 package api
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"net/http"
@@ -327,5 +328,79 @@ func TestBattlePriceDeltasAndPilotMembership(t *testing.T) {
 	}
 	if !reflect.DeepEqual(damage, map[int64]int64{70131: 8000, 70132: 10000, 70133: 1000}) {
 		t.Fatalf("pilot damage = %v", damage)
+	}
+}
+
+func TestDetectedBattleSummaryMatchesExistingDetailAndInclusiveLosses(t *testing.T) {
+	ctx, pool := localAPITestPool(t, "shrike_detected_summary_")
+	if err := testfixtures.SeedBattleGenerator(ctx, pool); err != nil {
+		t.Fatal(err)
+	}
+	const seed, secondSeed = int64(2000000001), int64(2000000002)
+	for _, table := range []string{"killmails", "killmail_attackers"} {
+		if _, err := pool.Exec(ctx, "UPDATE "+table+" SET killmail_time = '2026-09-24T12:11:00Z' WHERE killmail_id = $1", secondSeed); err != nil {
+			t.Fatal(err)
+		}
+	}
+	span, err := findKillmailBattleRange(ctx, pool, seed)
+	if err != nil || span.FirstKill.IsZero() {
+		t.Fatalf("seed window: %+v, %v", span, err)
+	}
+	// The explorer includes this kill at the exact end. Team assignment
+	// uses the clipped detection range, which must exclude it.
+	if _, err := pool.Exec(ctx, `INSERT INTO killmails(killmail_id, killmail_hash, killmail_time, solar_system_id)
+		VALUES (2000000005, 'at-end', $1, $2)`, span.End, span.SystemID); err != nil {
+		t.Fatal(err)
+	}
+	cache := newResponseCache(newFakeResponseCacheBackend(), 1<<20)
+	defer cache.Close()
+	reader := newCachedHomepageReader(pool, nil, cache, "summary-test")
+	// Fix the range independently of the late arrival, like a cached seed.
+	for _, id := range []int64{seed, secondSeed} {
+		key := fmt.Sprintf("killmail-battle-range:%d", id)
+		if _, err := cachedHomepage(ctx, reader, key, time.Minute, func(context.Context) (killmailBattleRange, error) { return span, nil }); err != nil {
+			t.Fatal(err)
+		}
+	}
+	report, err := reader.KillmailBattleSummary(ctx, seed)
+	if err != nil {
+		t.Fatal(err)
+	}
+	window, _, err := loadDetectedBattleWindow(ctx, pool, span, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	window.KillmailID = seed
+	old, err := buildBattleDetail(ctx, Options{DB: pool}, window, nil, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	delete(old, "killmail_id")
+	want, err := json.Marshal(normalizeJSON(old))
+	if err != nil || string(report.Detail) != string(want) {
+		t.Fatalf("summary detail differs from public representation: %s vs %s (%v)", report.Detail, want, err)
+	}
+	losses, err := readBattleLosses(ctx, Options{DB: pool}, &window)
+	if err != nil || len(losses) != 3 || len(window.Kills) != 2 || !reflect.DeepEqual(report.Events, losses) {
+		t.Fatalf("losses across the detection boundary: %+v vs %+v, %v", report.Events, losses, err)
+	}
+	// A second seed with no database can reuse the projection; the page
+	// path must not have stored the large attacker list in the window cache.
+	other := newCachedHomepageReader(nil, nil, cache, "summary-test")
+	hit, err := other.KillmailBattleSummary(ctx, secondSeed)
+	if err != nil || !reflect.DeepEqual(report, hit) {
+		t.Fatalf("second seed did not reuse the summary: %v", err)
+	}
+	if _, _, ok := cache.LoadState(ctx, reader.cacheKey("killmail-battle-window:"+span.cacheSuffix())); ok {
+		t.Fatal("summary serialized the participant window")
+	}
+	id, err := battle.Store(ctx, pool, &battle.Detected{SolarSystemID: span.SystemID, RegionID: span.RegionID, Start: span.Start, End: span.End}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	invalidateConflictBattleCache(ctx, Options{responseCache: cache})
+	redirect, err := reader.KillmailBattleSummary(ctx, seed)
+	if err != nil || int64(redirect.RedirectID) != id || len(redirect.Events) != 0 {
+		t.Fatalf("saved battle did not replace detected summary: %v, %v", redirect, err)
 	}
 }

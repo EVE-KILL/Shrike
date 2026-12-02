@@ -718,6 +718,7 @@ func invalidateConflictBattleCache(ctx context.Context, opts Options) {
 	}
 	opts.responseCache.DeleteMatching(ctx, "shrike:web-api:*:*battle*")
 	opts.responseCache.DeleteMatching(ctx, "shrike:homepage:*:killmail-battle-range:*")
+	opts.responseCache.DeleteMatching(ctx, "shrike:homepage:*:killmail-battle-summary:*")
 	opts.responseCache.DeleteMatching(ctx, "shrike:api:*:/battles*")
 	opts.responseCache.DeleteMatching(ctx, "web:shrike:api:*:/battles*")
 }

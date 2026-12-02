@@ -3,6 +3,7 @@ package frontend
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -17,6 +18,10 @@ import (
 type battleReportFixture struct {
 	report api.PreparedBattleReport
 	losses []battle.ReportLoss
+}
+
+func (f battleReportFixture) KillmailBattleSummary(context.Context, int64) (api.DetectedBattleSummary, error) {
+	return api.DetectedBattleSummary{Detail: f.report.Detail, Events: f.losses}, nil
 }
 
 func (f battleReportFixture) BattleReport(context.Context, int64) (api.PreparedBattleReport, error) {
@@ -204,5 +209,67 @@ func TestBattleLinksPreserveGenerationAndFiltersWithoutMutatingQuery(t *testing.
 	u, _ := url.Parse(link)
 	if u.Path != "/battle/1/kills" || u.Query().Get("killmail") != "99" || u.Query().Get("side") != "1" || u.Query().Has("from") || !reflect.DeepEqual(before, v.Query.Encode()) {
 		t.Fatalf("link %s query %s", link, v.Query.Encode())
+	}
+}
+
+type detectedSummaryFixture struct {
+	battleReportFixture
+	report    api.DetectedBattleSummary
+	err       error
+	seeds     []int64
+	lossReads int
+}
+
+func (f *detectedSummaryFixture) KillmailBattleSummary(_ context.Context, seed int64) (api.DetectedBattleSummary, error) {
+	f.seeds = append(f.seeds, seed)
+	return f.report, f.err
+}
+
+func (f *detectedSummaryFixture) BattleLosses(context.Context, int64, int64) ([]battle.ReportLoss, error) {
+	f.lossReads++
+	return nil, errors.New("loss data unavailable")
+}
+
+func TestDetectedSummaryReadsFightOnceAndPreservesFiltersAndFallback(t *testing.T) {
+	detail := json.RawMessage(`{"start_time":"2026-04-06T16:00:00Z","end_time":"2026-04-06T16:05:00Z","solar_system_name":"Fixture System","teams":[{},{}],"team_entities":[{"corps":[10]},{"corps":[20]}]}`)
+	f := &detectedSummaryFixture{report: api.DetectedBattleSummary{Detail: detail, Events: []battle.ReportLoss{
+		{ID: 1, Time: "2026-04-06T16:01:00Z", CorpID: 10, GroupID: 25, Value: 200, ShipName: "Matched ship"},
+		{ID: 2, Time: "2026-04-06T16:01:30Z", CorpID: 20, GroupID: 25, Value: 300, ShipName: "Other side"},
+	}}}
+	detailReads := 0
+	h := New(Options{BattleReports: f, ConflictsAPI: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		detailReads++
+		if r.URL.Path != "/api/battle/killmail/99" {
+			t.Fatal(r.URL.Path)
+		}
+		_, _ = w.Write(detail)
+	})})
+	get := func(path string) *httptest.ResponseRecorder {
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, httptest.NewRequest(http.MethodGet, canonicalOrigin+path, nil))
+		return w
+	}
+	for _, path := range []string{"/battle/42", "/_fragments/battle/42/summary"} {
+		w := get(path + "?killmail=99&side=0&group=25&minIsk=100&from=1775491200000&to=1775491500000")
+		if w.Code != 200 || !strings.Contains(w.Body.String(), "Matched ship") || strings.Contains(w.Body.String(), "Other side") {
+			t.Fatalf("%s filtered content mismatch (HTTP %d)", path, w.Code)
+		}
+	}
+	f.report = api.DetectedBattleSummary{RedirectID: 123}
+	w := get("/battle/42?killmail=99&side=0")
+	if w.Code != 302 || w.Header().Get("Location") != "/battle/123?side=0" {
+		t.Fatalf("saved redirect %d %q", w.Code, w.Header().Get("Location"))
+	}
+	f.err = pageStatusError(http.StatusNotFound)
+	if w := get("/battle/42?killmail=99"); w.Code != 200 || !strings.Contains(w.Body.String(), "Could not generate a battle report from this killmail") {
+		t.Fatalf("missing seed page: %d", w.Code)
+	}
+	if !reflect.DeepEqual(f.seeds, []int64{99, 99, 99, 99}) || f.lossReads != 0 || detailReads != 0 {
+		t.Fatalf("duplicated summary reads: %v, %d, %d", f.seeds, f.lossReads, detailReads)
+	}
+	f.err = errors.New("temporary lookup failure")
+	w = get("/battle/42?killmail=99")
+	if w.Code != 200 || !strings.Contains(w.Body.String(), "Unable to load battle losses.") || f.lossReads != 1 || detailReads != 1 {
+		t.Fatalf("partial failure lost the independent detail path: %d", w.Code)
 	}
 }

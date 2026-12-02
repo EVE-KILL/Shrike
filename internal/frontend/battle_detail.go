@@ -3,6 +3,7 @@ package frontend
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"math"
 	"net/http"
@@ -283,6 +284,29 @@ func (s *site) readBattleDetail(r *http.Request) (battleDetailView, error) {
 	v, err := parseBattleDetailRoute(r)
 	if err != nil {
 		return v, err
+	}
+	if v.KillmailID > 0 && v.Tab == "summary" && s.options.BattleReports != nil {
+		report, err := s.options.BattleReports.KillmailBattleSummary(r.Context(), v.KillmailID)
+		var status interface{ GetStatus() int }
+		switch {
+		case err == nil && report.RedirectID != 0:
+			v.Data.BattleID, v.Data.Redirect = int64(report.RedirectID), true
+			return v, nil
+		case err == nil:
+			if err := json.Unmarshal(report.Detail, &v.Data); err != nil {
+				return v, err
+			}
+			buildBattleLosses(&v, report.Events)
+			v.PreparedReport = true
+			return v, nil
+		case errors.As(err, &status) && status.GetStatus() == http.StatusNotFound:
+			v.Failed = true
+			return v, nil
+		case r.Context().Err() != nil:
+			return v, r.Context().Err()
+		}
+		// If enrichment is unavailable, the independent detail and loss
+		// readers below can still display the battle with a partial error.
 	}
 	if v.KillmailID == 0 && s.options.BattleReports != nil {
 		if ok, err := s.readPreparedBattleDetail(r.Context(), &v); ok || err != nil {

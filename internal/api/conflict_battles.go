@@ -614,29 +614,39 @@ type killmailBattleRange struct {
 }
 
 func readKillmailBattle(ctx context.Context, opts Options, killmailID int64) (*conflictBattleWindow, int32, error) {
-	if killmailID <= 0 || killmailID > math.MaxInt32 {
-		return nil, 0, apiError(http.StatusNotFound, "Killmail not found")
-	}
 	reader := newCachedHomepageReader(opts.DB, nil, opts.responseCache, opts.Commit)
-	seedKey := fmt.Sprintf("killmail-battle-range:%d", killmailID)
-	span, err := cachedHomepage(ctx, reader, seedKey, 30*time.Second, func(ctx context.Context) (killmailBattleRange, error) {
-		return findKillmailBattleRange(ctx, opts.DB, killmailID)
-	})
+	span, err := reader.killmailBattleRange(ctx, killmailID)
 	if err != nil || span.BattleID != 0 {
 		return nil, span.BattleID, err
 	}
-	if span.Missing != "" {
-		return nil, 0, apiError(http.StatusNotFound, span.Missing)
-	}
-	key := fmt.Sprintf("killmail-battle-window:%d:%d:%d:%d:%d:%d", span.SystemID, span.RegionID, span.Start.Unix(), span.End.Unix(), span.FirstKill.UnixMicro(), span.LastKill.UnixMicro())
+	key := "killmail-battle-window:" + span.cacheSuffix()
 	window, err := cachedHomepage(ctx, reader, key, 30*time.Second, func(ctx context.Context) (conflictBattleWindow, error) {
-		return loadDetectedBattleWindow(ctx, opts.DB, span)
+		window, _, err := loadDetectedBattleWindow(ctx, opts.DB, span, false)
+		return window, err
 	})
 	if err != nil {
 		return nil, 0, err
 	}
 	window.KillmailID = killmailID
 	return &window, 0, nil
+}
+
+func (span killmailBattleRange) cacheSuffix() string {
+	return fmt.Sprintf("%d:%d:%d:%d:%d:%d", span.SystemID, span.RegionID, span.Start.Unix(), span.End.Unix(), span.FirstKill.UnixMicro(), span.LastKill.UnixMicro())
+}
+
+func (r *HomepageReader) killmailBattleRange(ctx context.Context, killmailID int64) (killmailBattleRange, error) {
+	if killmailID <= 0 || killmailID > math.MaxInt32 {
+		return killmailBattleRange{}, apiError(http.StatusNotFound, "Killmail not found")
+	}
+	key := fmt.Sprintf("killmail-battle-range:%d", killmailID)
+	span, err := cachedHomepage(ctx, r, key, 30*time.Second, func(ctx context.Context) (killmailBattleRange, error) {
+		return findKillmailBattleRange(ctx, r.db, killmailID)
+	})
+	if err == nil && span.Missing != "" {
+		err = apiError(http.StatusNotFound, span.Missing)
+	}
+	return span, err
 }
 
 func findKillmailBattleRange(ctx context.Context, db Database, killmailID int64) (killmailBattleRange, error) {
@@ -709,10 +719,15 @@ func findKillmailBattleRange(ctx context.Context, db Database, killmailID int64)
 	return span, nil
 }
 
-func loadDetectedBattleWindow(ctx context.Context, db Database, span killmailBattleRange) (conflictBattleWindow, error) {
+func loadDetectedBattleWindow(ctx context.Context, db Database, span killmailBattleRange, withLosses bool) (conflictBattleWindow, []battle.ReportLoss, error) {
 	window := conflictBattleWindow{SystemIDs: []int32{span.SystemID}, SystemID: span.SystemID, RegionID: span.RegionID, Start: span.Start, End: span.End, TeamIndices: []int{0, 1}}
+	var losses []battle.ReportLoss
 	g, loadCtx := errgroup.WithContext(ctx)
 	g.Go(func() (err error) {
+		if withLosses {
+			window.Kills, losses, err = loadDetectedBattleKillsAndLosses(loadCtx, db, span)
+			return
+		}
 		window.Kills, err = loadConflictBattleKillmails(loadCtx, db, window.SystemIDs, span.FirstKill, span.LastKill, false)
 		return
 	})
@@ -721,13 +736,13 @@ func loadDetectedBattleWindow(ctx context.Context, db Database, span killmailBat
 		return
 	})
 	if err := g.Wait(); err != nil {
-		return conflictBattleWindow{}, err
+		return conflictBattleWindow{}, nil, err
 	}
 	window.Assignment = battle.AssignTeams(window.Kills, window.Attackers)
 	if len(window.Assignment.CorpTeam) == 0 {
-		return conflictBattleWindow{}, apiError(http.StatusNotFound, "Could not detect battle sides from this killmail")
+		return conflictBattleWindow{}, nil, apiError(http.StatusNotFound, "Could not detect battle sides from this killmail")
 	}
-	return window, nil
+	return window, losses, nil
 }
 
 func loadSavedConflictBattleWindow(
