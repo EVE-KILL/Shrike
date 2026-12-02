@@ -23,11 +23,28 @@ type requestState struct {
 	captured atomic.Bool
 	route    string
 	surface  string
+
+	htmlEncoding      string
+	htmlRenderedBytes int
+	htmlEncoderBusy   bool
 }
 
 func requestStateFrom(ctx context.Context) *requestState {
 	state, _ := ctx.Value(requestStateKey{}).(*requestState)
 	return state
+}
+
+// RecordPublicHTMLEncoding annotates the existing HTTP completion event
+// after an anonymous shared HTML document passes the compression gates.
+func RecordPublicHTMLEncoding(ctx context.Context, renderedBytes int, encoding string, busy bool) {
+	state := requestStateFrom(ctx)
+	if state == nil || state.surface != "frontend" {
+		return
+	}
+	switch encoding {
+	case "br", "gzip", "identity", "none":
+		state.htmlEncoding, state.htmlRenderedBytes, state.htmlEncoderBusy = encoding, renderedBytes, busy
+	}
 }
 
 // SetRoute accepts router templates, never a query string or a concrete ID.
@@ -125,6 +142,11 @@ func HTTP(surface string, next http.Handler) http.Handler {
 			event := log.Info().Ctx(ctx)
 			if metrics.Code >= 500 {
 				event = log.Error().Ctx(ctx).Bool("sentry_handled", true)
+			}
+			if state.htmlEncoding != "" {
+				event.Str("html_encoding", state.htmlEncoding).
+					Int("html_rendered_bytes", state.htmlRenderedBytes).
+					Bool("html_encoder_busy", state.htmlEncoderBusy)
 			}
 			event.Str("operation", "http.request").Str("surface", surface).
 				Str("method", r.Method).Str("route", state.route).Int("status", metrics.Code).
