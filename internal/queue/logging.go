@@ -112,7 +112,7 @@ func (m *jobLogMiddleware) Work(
 		Int("max_attempts", job.MaxAttempts).
 		Logger()
 
-	logger.Info().Msg("job started")
+	logger.Info().Bool("sentry_log", job.Attempt != 1).Msg("job started")
 	started := time.Now()
 	err := runWithDeferral(ctx, doInner)
 	elapsed := time.Since(started)
@@ -126,7 +126,8 @@ func (m *jobLogMiddleware) Work(
 			"status":      "completed",
 			"duration_ms": elapsed.Milliseconds(),
 		})
-		logger.Info().Dur("duration", elapsed).Msg("job completed")
+		logger.Info().Dur("duration", elapsed).
+			Bool("sentry_log", job.Attempt != 1 || elapsed >= time.Second).Msg("job completed")
 		return nil
 	}
 

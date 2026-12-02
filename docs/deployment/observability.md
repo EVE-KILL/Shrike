@@ -15,7 +15,7 @@ the ignored `.env`; never put an auth token or private MCP configuration in Git.
 | `SENTRY_TRACES_SAMPLE_RATE` | `0.1` | Fraction of traces retained; `1` records every trace |
 | `SENTRY_LOGS` | `true` | Structured zerolog and River/slog logs |
 | `SENTRY_LOG_LEVEL` | `info` | Minimum log severity sent to Sentry |
-| `SENTRY_LOG_SAMPLE_RATE` | `1` | Fraction of info/debug logs retained; warnings/errors are retained |
+| `SENTRY_LOG_SAMPLE_RATE` | `1` | Fraction of eligible info/debug logs retained. Warnings and errors bypass sampling. |
 | `SENTRY_METRICS` | `true` | Application metrics and periodic runtime gauges |
 
 Error monitoring is independent of trace/log sampling. Errors are not sampled.
@@ -56,10 +56,16 @@ availability or job retries.
   entire lifetime.
 - Go runtime: goroutines, heap bytes/objects and GC cycles, every 30 seconds.
 
-Metrics are flushed every 15 seconds. Counters are summed exactly and gauges
-retain the latest value per label set. Duration distributions use up to 64
-uniformly sampled observations per series per interval; use traces for exact
-individual requests. A 2,048-series limit bounds memory, and
+Structured process logs retain HTTP completions and job lifecycle events. HTTP
+errors and requests taking at least one second are eligible for Sentry logs.
+First-attempt job starts and successful first attempts under one second stay
+in the process logs. Retry attempts, slow completions, snoozes, warnings,
+failures and named cron events remain eligible for forwarding.
+
+Metrics are flushed every minute. Counters are summed exactly and gauges
+retain the latest value per label set. Duration distributions use up to four
+uniformly sampled observations per series per interval. Individual traces
+record timings for sampled requests. A 2,048-series limit bounds memory, and
 `telemetry.metrics.dropped_observations` reports observations rejected by that
 limit. Keep metric labels categorical: routes, operation names, queue, cache
 tier and outcome. Never label metrics with a character, killmail, user or key.

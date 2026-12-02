@@ -1,12 +1,14 @@
 package telemetry
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -16,6 +18,7 @@ import (
 	"github.com/eve-kill/shrike/internal/retry"
 	"github.com/getsentry/sentry-go"
 	"github.com/rs/zerolog"
+	"github.com/rs/zerolog/log"
 )
 
 func testRuntime(t *testing.T) (*Runtime, *sentry.MockTransport) {
@@ -122,6 +125,48 @@ func TestLogAndMetricTraceCorrelation(t *testing.T) {
 	}
 	if logs != 1 || distributions != 1 {
 		t.Fatalf("logs=%d distributions=%d", logs, distributions)
+	}
+}
+
+func TestLocalRequestLogsAndSentryFailures(t *testing.T) {
+	r, transport := testRuntime(t)
+	var local bytes.Buffer
+	previous := log.Logger
+	log.Logger = zerolog.New(zerolog.MultiLevelWriter(&local, LogWriter{})).Hook(LogHook{})
+	t.Cleanup(func() { log.Logger = previous })
+	for _, status := range []int{200, 302, 404, 503, 204} {
+		handler := HTTP("frontend", http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			if status == http.StatusNoContent {
+				time.Sleep(time.Second)
+			}
+			w.WriteHeader(status)
+		}))
+		handler.ServeHTTP(httptest.NewRecorder(), httptest.NewRequest(http.MethodGet, "/test", nil))
+	}
+	// A warning still goes to Sentry even if a producer marked it local.
+	log.Warn().Bool("sentry_log", false).Msg("worker warning")
+	r.Close()
+	if got := strings.Count(local.String(), "HTTP request completed"); got != 5 {
+		t.Fatalf("local request logs = %d, want all five", got)
+	}
+	var statuses []int
+	var warning, serverError bool
+	for _, event := range transport.Events() {
+		for _, entry := range event.Logs {
+			switch entry.Body {
+			case "HTTP request completed":
+				statuses = append(statuses, int(entry.Attributes["status"].AsFloat64()))
+			case "worker warning":
+				warning = true
+			}
+		}
+		for _, exception := range event.Exception {
+			serverError = serverError || strings.Contains(exception.Value, "HTTP 503")
+		}
+	}
+	slices.Sort(statuses)
+	if !slices.Equal(statuses, []int{204, 404, 503}) || !warning || !serverError {
+		t.Fatalf("Sentry request statuses=%v, warning=%t, 503 exception=%t", statuses, warning, serverError)
 	}
 }
 

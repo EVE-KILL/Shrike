@@ -129,6 +129,7 @@ func HTTP(surface string, next http.Handler) http.Handler {
 			event.Str("operation", "http.request").Str("surface", surface).
 				Str("method", r.Method).Str("route", state.route).Int("status", metrics.Code).
 				Dur("duration", metrics.Duration).Int64("response_bytes", metrics.Written).
+				Bool("sentry_log", metrics.Code < 200 || metrics.Code >= 400 || metrics.Duration >= time.Second).
 				Str("cache_status", w.Header().Get("X-Cache")).Msg("HTTP request completed")
 		}
 	}))

@@ -133,7 +133,7 @@ func (r *Runtime) collect() {
 	defer close(r.done)
 	ticker := time.NewTicker(30 * time.Second)
 	defer ticker.Stop()
-	metricsTicker := time.NewTicker(15 * time.Second)
+	metricsTicker := time.NewTicker(time.Minute)
 	defer metricsTicker.Stop()
 	for {
 		select {

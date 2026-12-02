@@ -33,6 +33,9 @@ func TestJobLogMiddlewareReportsStartAndCompletion(t *testing.T) {
 	}
 	assertLogRecord(t, records[0], "info", "job started")
 	assertLogRecord(t, records[1], "info", "job completed")
+	if records[0]["sentry_log"] != false || records[1]["sentry_log"] != false {
+		t.Fatalf("routine first-attempt logs should be local: %v", records)
+	}
 	if got := records[0]["job_id"]; got != float64(job.ID) {
 		t.Errorf("job_id = %v, want %d", got, job.ID)
 	}
@@ -41,6 +44,34 @@ func TestJobLogMiddlewareReportsStartAndCompletion(t *testing.T) {
 	}
 	if _, ok := records[1]["duration"]; !ok {
 		t.Error("completion log has no duration")
+	}
+}
+
+func TestJobLogMiddlewareForwardsRetrySuccessAndSlowCompletion(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		attempt int
+		delay   time.Duration
+	}{
+		{"retry", 2, 0},
+		{"slow first attempt", 1, time.Second},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var output bytes.Buffer
+			middleware := newJobLogMiddleware(zerolog.New(&output))
+			job := testJobRow()
+			job.Attempt = tc.attempt
+			if err := middleware.Work(context.Background(), job, func(context.Context) error {
+				time.Sleep(tc.delay)
+				return nil
+			}); err != nil {
+				t.Fatal(err)
+			}
+			records := logRecords(t, output.String())
+			if len(records) != 2 || records[0]["sentry_log"] != (tc.attempt > 1) || records[1]["sentry_log"] != true {
+				t.Fatalf("job log forwarding flags: %v", records)
+			}
+		})
 	}
 }
 

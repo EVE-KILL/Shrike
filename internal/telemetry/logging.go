@@ -54,6 +54,12 @@ func (LogWriter) WriteLevel(level zerolog.Level, data []byte) (int, error) {
 	if fields["subsystem"] == "ingress" {
 		return len(data), nil
 	}
+	// Producers mark routine completions for local logging. Warnings and
+	// errors always continue through the usual Sentry handling.
+	if level < zerolog.WarnLevel && fields["sentry_log"] == false {
+		return len(data), nil
+	}
+	delete(fields, "sentry_log")
 	message, _ := fields[zerolog.MessageFieldName].(string)
 	hub := sentry.CurrentHub().Clone()
 	if trace, ok := fields["_sentry_trace_id"].(string); ok {

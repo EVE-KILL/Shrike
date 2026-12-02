@@ -13,7 +13,7 @@ import (
 
 const (
 	maxMetricSeries    = 2048
-	maxDurationSamples = 64
+	maxDurationSamples = 4
 )
 
 type MetricOption struct {
