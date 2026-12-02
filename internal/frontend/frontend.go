@@ -6,7 +6,6 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/url"
-	"strconv"
 	"strings"
 	"time"
 
@@ -82,6 +81,7 @@ type LegacyReader interface {
 	LegacyArchiveTop(context.Context, string, int) ([]api.TopEntry, error)
 	LegacyArchiveKills(context.Context, url.Values) (api.KilllistPage, error)
 	LegacyArchiveKill(context.Context, int64) (api.LegacyArchiveKillData, bool, error)
+	LegacyArchiveKillExists(context.Context, int64) (bool, error)
 }
 
 type RankingsReader interface {
@@ -321,15 +321,7 @@ func New(options Options) http.Handler {
 		mux.HandleFunc("GET /_fragments/legacy/top", s.legacyTopFragment)
 	}
 	if options.Killmail != nil {
-		page := s.pageHandler(s.loadKillmailPage)
-		mux.HandleFunc("GET /kill/{id}", func(w http.ResponseWriter, r *http.Request) {
-			id, err := strconv.ParseInt(r.PathValue("id"), 10, 64)
-			if err == nil && id > 0 && id < 7_500_000 {
-				http.Redirect(w, r, "/legacy/kill/"+strconv.FormatInt(id, 10), http.StatusMovedPermanently)
-				return
-			}
-			page.ServeHTTP(w, r)
-		})
+		mux.Handle("GET /kill/{id}", s.pageHandler(s.loadKillmailPage))
 	}
 	if options.Rankings != nil {
 		mux.Handle("GET /rankings", s.pageHandler(s.rankingsPage))

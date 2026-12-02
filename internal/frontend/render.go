@@ -85,7 +85,11 @@ func (s *site) pageHandler(load pageLoader) http.Handler {
 		requeststats.From(r.Context()).AddLoad(time.Since(loaded))
 		if err == nil && page.RedirectPath != "" {
 			if _, err = canonicalURL(page.RedirectPath); err == nil {
-				http.Redirect(w, r, page.RedirectPath, http.StatusFound)
+				status := http.StatusFound
+				if page.Status == http.StatusMovedPermanently {
+					status = page.Status
+				}
+				http.Redirect(w, r, page.RedirectPath, status)
 				return
 			}
 		}

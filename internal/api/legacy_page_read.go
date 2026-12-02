@@ -118,6 +118,12 @@ type LegacyArchiveItem struct {
 	Quantity int64   `json:"quantity"`
 }
 
+func (r *HomepageReader) LegacyArchiveKillExists(ctx context.Context, id int64) (bool, error) {
+	var found bool
+	err := r.db.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM old_killmails WHERE killmail_id = $1)`, id).Scan(&found)
+	return found, err
+}
+
 func (r *HomepageReader) LegacyArchiveKill(ctx context.Context, id int64) (LegacyArchiveKillData, bool, error) {
 	payload, err := legacyArchiveKillHandler(Options{DB: r.db})(ctx, &legacyRequest{Params: map[string]string{"id": strconv.FormatInt(id, 10)}})
 	if err != nil {

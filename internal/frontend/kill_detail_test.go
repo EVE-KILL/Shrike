@@ -2,6 +2,7 @@ package frontend
 
 import (
 	"context"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"strconv"
@@ -56,6 +57,71 @@ func (r testKillmailReader) KillmailPage(context.Context, int64) (api.KillmailPa
 	return r.data, r.found, nil
 }
 
+type archiveLookupReader struct {
+	testLegacyReader
+	probes int
+	err    error
+}
+
+func (r *archiveLookupReader) LegacyArchiveKillExists(ctx context.Context, id int64) (bool, error) {
+	r.probes++
+	if r.err != nil {
+		return false, r.err
+	}
+	return r.testLegacyReader.LegacyArchiveKillExists(ctx, id)
+}
+
+func TestKillPagesChooseTheRequestedArchiveOrModernRecord(t *testing.T) {
+	for _, tt := range []struct {
+		name       string
+		path       string
+		modern     bool
+		status     int
+		location   string
+		canonical  string
+		probes     int
+		probeFails bool
+	}{
+		{name: "both on modern route", path: "/kill/123", modern: true, status: 200, canonical: "/kill/123"},
+		{name: "both on archive route", path: "/legacy/kill/123", modern: true, status: 200, canonical: "/legacy/kill/123"},
+		{name: "modern only", path: "/kill/456", modern: true, status: 200, canonical: "/kill/456"},
+		{name: "cached legacy redirect reaches modern", path: "/legacy/kill/456?preview=none", modern: true, status: 200, canonical: "/kill/456"},
+		{name: "archive only", path: "/kill/123", status: 301, location: "/legacy/kill/123", probes: 1},
+		{name: "archive only at destination", path: "/legacy/kill/123", status: 200, canonical: "/legacy/kill/123"},
+		{name: "neither on modern route", path: "/kill/456", status: 404, probes: 1},
+		{name: "neither on archive route", path: "/legacy/kill/456", status: 404},
+		{name: "modern range miss", path: "/kill/7500000", status: 404},
+		{name: "above historical redirect range", path: "/legacy/kill/7500000", modern: true, status: 404},
+		{name: "database error", path: "/kill/456", status: 500, probes: 1, probeFails: true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			archive := &archiveLookupReader{}
+			if tt.probeFails {
+				archive.err = errors.New("archive unavailable")
+			}
+			data := api.KillmailPageData{Victim: api.KillmailVictim{ShipName: "Modern ship"}}
+			handler := New(Options{Legacy: archive, Killmail: testKillmailReader{data: data, found: tt.modern}})
+			w := httptest.NewRecorder()
+			handler.ServeHTTP(w, httptest.NewRequest(http.MethodGet, tt.path, nil))
+			if w.Code != tt.status || w.Header().Get("Location") != tt.location || archive.probes != tt.probes {
+				t.Fatalf("status %d, Location %q, archive probes %d", w.Code, w.Header().Get("Location"), archive.probes)
+			}
+			if tt.canonical != "" {
+				body := w.Body.String()
+				if !strings.Contains(body, `rel="canonical" href="https://eve-kill.com`+tt.canonical+`"`) {
+					t.Errorf("missing canonical %s", tt.canonical)
+				}
+				if strings.HasPrefix(tt.canonical, "/legacy/") != strings.Contains(body, "View original killmail text") {
+					t.Error("rendered the wrong killmail namespace")
+				}
+				if strings.HasPrefix(tt.canonical, "/kill/") && (!strings.Contains(body, "Modern ship") || !strings.Contains(body, `"item":"https://eve-kill.com`+tt.canonical+`"`)) {
+					t.Error("missing the modern content or its canonical breadcrumb")
+				}
+			}
+		})
+	}
+}
+
 func ptrKill[T any](value T) *T { return &value }
 
 func TestKillDetailGroupsAndWheel(t *testing.T) {
@@ -88,7 +154,6 @@ func TestKillDetailRoute(t *testing.T) {
 		contains string
 	}{
 		{"/kill/138563696", 200, "Talwar destroyed in Eystur by 1 attacker"},
-		{"/kill/123", 301, "/legacy/kill/123"},
 		{"/kill/nope", 404, "Page not found"},
 	} {
 		w := httptest.NewRecorder()

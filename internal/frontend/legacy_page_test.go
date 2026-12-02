@@ -26,6 +26,9 @@ func (testLegacyReader) LegacyArchiveKills(_ context.Context, _ url.Values) (api
 		ShipName: "Apocalypse", TotalValue: 93936840,
 	}}, HasMore: true, Cursor: &id}, nil
 }
+func (testLegacyReader) LegacyArchiveKillExists(_ context.Context, id int64) (bool, error) {
+	return id == 123, nil
+}
 func (testLegacyReader) LegacyArchiveKill(_ context.Context, id int64) (api.LegacyArchiveKillData, bool, error) {
 	if id != 123 {
 		return api.LegacyArchiveKillData{}, false, nil

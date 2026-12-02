@@ -162,6 +162,12 @@ func eveLink(node *xhtml.Node) string {
 			return "/item/" + parts[0]
 		}
 		if len(parts) == 2 && digits(parts[0]) && digits(parts[1]) {
+			// SDE inventory group 1 (Character) includes the current character
+			// type and these legacy bloodline types. The second ID is the pilot.
+			typeID, _ := strconv.ParseUint(parts[0], 10, 64)
+			if (typeID >= 1373 && typeID <= 1386) || typeID == 34574 {
+				return "/character/" + parts[1]
+			}
 			kind := map[string]string{"2": "corporation", "3": "region", "4": "constellation", "5": "system", "16159": "alliance"}[parts[0]]
 			if kind != "" {
 				return fmt.Sprintf("/%s/%s", kind, parts[1])

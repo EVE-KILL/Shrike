@@ -30,6 +30,11 @@ func (r remoteLegacy) LegacyArchiveTop(ctx context.Context, kind string, year in
 func (r remoteLegacy) LegacyArchiveKills(ctx context.Context, query url.Values) (api.KilllistPage, error) {
 	return fixtureRead[api.KilllistPage](ctx, r.origin, "/api/legacy/kills?"+query.Encode())
 }
+func (r remoteLegacy) LegacyArchiveKillExists(ctx context.Context, id int64) (bool, error) {
+	_, found, err := r.LegacyArchiveKill(ctx, id)
+	return found, err
+}
+
 func (r remoteLegacy) LegacyArchiveKill(ctx context.Context, id int64) (api.LegacyArchiveKillData, bool, error) {
 	data, err := fixtureRead[api.LegacyArchiveKillData](ctx, r.origin, "/api/legacy/kill/"+strconv.FormatInt(id, 10))
 	var failure *fixtureHTTPError

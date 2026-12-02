@@ -2,6 +2,7 @@ package frontend
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"math"
 	"net/http"
@@ -607,11 +608,29 @@ func killDamageWidth(value, top int64) float64 {
 	return math.Max(2, float64(value)*100/float64(top))
 }
 
+// Earlier releases permanently redirected every ID below this bound to the archive.
+const legacyKillRedirectBound = 7_500_000
+
 func (s *site) loadKillmailPage(r *http.Request) (Page, error) {
 	id, err := strconv.ParseInt(r.PathValue("id"), 10, 64)
 	if err != nil || id <= 0 {
 		return Page{}, ErrNotFound
 	}
+	page, err := s.modernKillmailPage(r, id)
+	if !errors.Is(err, ErrNotFound) || id >= legacyKillRedirectBound || s.options.Legacy == nil {
+		return page, err
+	}
+	archived, err := s.options.Legacy.LegacyArchiveKillExists(r.Context(), id)
+	if err != nil {
+		return Page{}, err
+	}
+	if archived {
+		return Page{RedirectPath: idPath("legacy/kill", id), Status: http.StatusMovedPermanently}, nil
+	}
+	return Page{}, ErrNotFound
+}
+
+func (s *site) modernKillmailPage(r *http.Request, id int64) (Page, error) {
 	data, found, err := s.options.Killmail.KillmailPage(r.Context(), id)
 	if err != nil {
 		return Page{}, err
@@ -647,6 +666,7 @@ func (s *site) loadKillmailPage(r *http.Request) (Page, error) {
 		kind = "article"
 		card = ""
 	}
-	structured := []any{map[string]any{"@context": "https://schema.org", "@type": "BreadcrumbList", "itemListElement": []any{map[string]any{"@type": "ListItem", "position": 1, "name": "Home", "item": canonicalOrigin + "/"}, map[string]any{"@type": "ListItem", "position": 2, "name": "Kills", "item": canonicalOrigin + "/kills/latest"}, map[string]any{"@type": "ListItem", "position": 3, "name": title, "item": canonicalOrigin + r.URL.Path}}}, map[string]any{"@context": "https://schema.org", "@type": "Article", "headline": title, "description": desc, "datePublished": data.KillmailTime.UTC().Format(time.RFC3339), "author": map[string]string{"@type": "Organization", "name": "EVE-KILL"}}}
-	return Page{Metadata: Metadata{Title: title, OGTitle: title + " | " + data.SolarSystemName, TwitterTitle: title + " — EVE-KILL", TwitterCard: card, ThemeColor: view.Accent, Description: desc, CanonicalPath: r.URL.Path, Image: image, ImageAlt: killShip(data), ImageWidth: imageWidth, ImageHeight: imageHeight, NoSocialImage: preview == "none", Kind: kind, Indexable: true, CommentMedia: true, CommentEditor: true, StructuredData: structured, Stylesheets: []string{"kill-detail.css", "comment-thread.css"}, ModuleScripts: []string{"kill-detail.js", "comment-thread.js"}}, Content: killDetailPage(view), SharedCacheTTL: 5 * time.Minute}, nil
+	canonicalPath := idPath("kill", id)
+	structured := []any{map[string]any{"@context": "https://schema.org", "@type": "BreadcrumbList", "itemListElement": []any{map[string]any{"@type": "ListItem", "position": 1, "name": "Home", "item": canonicalOrigin + "/"}, map[string]any{"@type": "ListItem", "position": 2, "name": "Kills", "item": canonicalOrigin + "/kills/latest"}, map[string]any{"@type": "ListItem", "position": 3, "name": title, "item": canonicalOrigin + canonicalPath}}}, map[string]any{"@context": "https://schema.org", "@type": "Article", "headline": title, "description": desc, "datePublished": data.KillmailTime.UTC().Format(time.RFC3339), "author": map[string]string{"@type": "Organization", "name": "EVE-KILL"}}}
+	return Page{Metadata: Metadata{Title: title, OGTitle: title + " | " + data.SolarSystemName, TwitterTitle: title + " — EVE-KILL", TwitterCard: card, ThemeColor: view.Accent, Description: desc, CanonicalPath: canonicalPath, Image: image, ImageAlt: killShip(data), ImageWidth: imageWidth, ImageHeight: imageHeight, NoSocialImage: preview == "none", Kind: kind, Indexable: true, CommentMedia: true, CommentEditor: true, StructuredData: structured, Stylesheets: []string{"kill-detail.css", "comment-thread.css"}, ModuleScripts: []string{"kill-detail.js", "comment-thread.js"}}, Content: killDetailPage(view), SharedCacheTTL: 5 * time.Minute}, nil
 }

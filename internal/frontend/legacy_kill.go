@@ -31,6 +31,11 @@ func (s *site) loadLegacyKillPage(r *http.Request) (Page, error) {
 		return Page{}, err
 	}
 	if !found {
+		if id < legacyKillRedirectBound && s.options.Killmail != nil {
+			// A browser may still remember the old /kill/{id} redirect. Render
+			// the modern record here so sending it back cannot create a loop.
+			return s.modernKillmailPage(r, id)
+		}
 		return Page{}, ErrNotFound
 	}
 	view := legacyKillView{Data: data}
