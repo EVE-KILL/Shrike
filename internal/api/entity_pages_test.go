@@ -156,13 +156,14 @@ func TestEntityKilllistScopeBoundsEachBranchBeforeUnion(t *testing.T) {
 		"UNION",
 		"SELECT DISTINCT ON (actor.killmail_time, actor.killmail_id)",
 		"ORDER BY actor.killmail_time DESC, actor.killmail_id DESC",
+		"ORDER BY scoped.killmail_id DESC LIMIT $2",
 	} {
 		if !strings.Contains(plan.SQL, fragment) {
 			t.Errorf("bounded combined scope missing %q:\n%s", fragment, plan.SQL)
 		}
 	}
-	if got := strings.Count(plan.SQL, "LIMIT $2"); got != 2 {
-		t.Fatalf("branch limits = %d, want 2:\n%s", got, plan.SQL)
+	if got := strings.Count(plan.SQL, "LIMIT $2"); got != 3 {
+		t.Fatalf("limits = %d, want two bounded branches and one bounded parent join:\n%s", got, plan.SQL)
 	}
 }
 

@@ -549,13 +549,9 @@ func buildEntityKilllistScopePlan(
 		lossConditions = append(lossConditions, "k.killmail_id < "+parameter)
 		factionCursor = "AND actor.killmail_id < " + parameter
 		attackConditions = append(attackConditions, fmt.Sprintf(`
-			(actor.killmail_time < (
-				SELECT killmail_time FROM killmails WHERE killmail_id = %[1]s
-			) OR (
-			 actor.killmail_time = (
-			   SELECT killmail_time FROM killmails WHERE killmail_id = %[1]s
-			 ) AND actor.killmail_id < %[1]s
-			))`, parameter))
+			(actor.killmail_time, actor.killmail_id) < (
+				(SELECT killmail_time FROM killmails WHERE killmail_id = %[1]s), %[1]s
+			)`, parameter))
 	}
 
 	attackerJoin := ""
@@ -579,7 +575,7 @@ func buildEntityKilllistScopePlan(
 		strings.Join(lossConditions, " AND "), branchLimitParameter,
 	)
 	plan := entityKilllistScopePlan{Args: args, Order: order, Offset: offset, Numbered: numbered}
-	if role == "losses" && offset == 0 {
+	if role == "losses" {
 		// Victim filtering already reads the parent rows. Carry the bounded
 		// page forward without looking up every killmail a second time.
 		plan.SQL = "SELECT k.*" + lossSource
@@ -619,19 +615,21 @@ func buildEntityKilllistScopePlan(
 			branchLimitParameter,
 		)
 	}
-	scope := ""
-	switch role {
-	case "losses":
-		scope = lossScope
-	case "kills":
-		scope = attackScope
-	default:
+	scope := attackScope
+	parentBound := ""
+	if role != "kills" {
 		scope = fmt.Sprintf(`
 			(%s)
 			UNION
 			(%s)`, lossScope, attackScope)
+		if !numbered {
+			// Visit combined candidates in display order. Bound the join after
+			// looking up parents so an orphan attacker cannot shorten a page.
+			scope += " ORDER BY killmail_id DESC"
+			parentBound = fmt.Sprintf(" ORDER BY scoped.killmail_id DESC LIMIT $%d", branchLimitParameter)
+		}
 	}
-	plan.SQL = "WITH scoped AS MATERIALIZED (" + scope + ") SELECT k.* FROM scoped JOIN killmails k USING (killmail_id)"
+	plan.SQL = "WITH scoped AS MATERIALIZED (" + scope + ") SELECT k.* FROM scoped JOIN killmails k USING (killmail_id)" + parentBound
 	return plan
 }
 

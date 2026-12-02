@@ -352,16 +352,20 @@ const dashboardActivitySQL = `
 	GROUP BY hour, dow
 	ORDER BY dow, hour`
 
-// Archived kills outside the backfilled window and kills from older writers
-// use one indexed attacker read per missing projection.
+// Fetch the pilot's projections in one index scan. A missing projection falls
+// back to the original attackers, including on partially backfilled archives.
 const characterFleetAffiliationsSQL = `
 	WITH mine AS MATERIALIZED (
 		SELECT DISTINCT killmail_id
 		FROM killmail_attackers
 		WHERE character_id = $1 AND killmail_time >= $2
+	), prepared AS MATERIALIZED (
+		SELECT killmail_id, kinds, entity_ids, sole_character_ids
+		FROM killmail_fleet_affiliations
+		WHERE killmail_id = ANY(ARRAY(SELECT killmail_id FROM mine))
 	), summaries AS MATERIALIZED (
 		SELECT m.killmail_id, f.kinds, f.entity_ids, f.sole_character_ids
-		FROM mine m LEFT JOIN killmail_fleet_affiliations f USING (killmail_id)
+		FROM mine m LEFT JOIN prepared f USING (killmail_id)
 	), affiliations AS (
 		SELECT f.kind, f.entity_id
 		FROM summaries s

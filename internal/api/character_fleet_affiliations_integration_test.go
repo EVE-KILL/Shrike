@@ -69,6 +69,12 @@ func TestCharacterFleetAffiliationsBackfillAndIngestion(t *testing.T) {
 		t.Fatalf("live affiliation entries = %d, err = %v", entries, err)
 	}
 	assertAffiliations("0:12:2", "0:11:1", "1:22:2", "1:21:1")
+	// A partially backfilled window combines the projection for 101 and the
+	// raw attackers for 100. Each kill still contributes once per affiliation.
+	if _, err := pool.Exec(ctx, `DELETE FROM killmail_fleet_affiliations WHERE killmail_id = 100`); err != nil {
+		t.Fatal(err)
+	}
+	assertAffiliations("0:12:2", "0:11:1", "1:22:2", "1:21:1")
 	if err := killmail.Delete(ctx, pool, 101); err != nil {
 		t.Fatal(err)
 	}

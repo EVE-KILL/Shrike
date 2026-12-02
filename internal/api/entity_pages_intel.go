@@ -87,6 +87,19 @@ var organizationIntelConfigs = map[string]organizationIntelConfig{
 	},
 }
 
+// Keep the indexed victim lookup before the edge expansion. With a list
+// parameter in an IN predicate, Memgraph starts from all affiliated attackers.
+const organizationSharedEnemiesSQL = `
+	UNWIND $enemies AS foe
+	WITH DISTINCT foe
+	MATCH (vic:Character {%[1]s: foe})
+	WITH vic
+	MATCH (atk:Character)-[r:KILLED]->(vic)
+	WHERE atk.%[1]s IS NOT NULL AND atk.%[1]s <> $id
+	WITH atk.%[1]s AS other, vic.%[1]s AS enemy, sum(r.weight) AS kills
+	WHERE kills >= 20
+	RETURN other, enemy, kills`
+
 func emptyOrganizationIntel(kind string) map[string]any {
 	census := map[string]any{
 		"total": int64(0), "fcs": int64(0), "logis": int64(0),
@@ -239,14 +252,7 @@ func loadOrganizationGraphIntel(
 
 	sharedScores := map[int64]int64{}
 	if len(enemyIDs) > 0 {
-		sharedSQL := fmt.Sprintf(`
-			MATCH (atk:Character)-[r:KILLED]->(vic:Character)
-			WHERE vic.%[1]s IN $enemies
-			  AND atk.%[1]s IS NOT NULL AND atk.%[1]s <> $id
-			WITH atk.%[1]s AS other, vic.%[1]s AS enemy,
-			     sum(r.weight) AS kills
-			WHERE kills >= 20
-			RETURN other, enemy, kills`, config.PeerProperty)
+		sharedSQL := fmt.Sprintf(organizationSharedEnemiesSQL, config.PeerProperty)
 		sharedRows, err := opts.Graph.Read(ctx, sharedSQL, map[string]any{
 			"enemies": enemyIDs, "id": id,
 		})

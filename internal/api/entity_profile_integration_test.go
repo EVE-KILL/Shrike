@@ -182,6 +182,7 @@ func TestEntityCombinedPageEnrichesOrderedDistinctKills(t *testing.T) {
 		{2, nil, 11, 2, 10, true},
 		{3, nil, 1, 1, 1, true}, // Public numbered pages use the stats total, including both roles.
 		{1, new(int64(12)), 11, 2, 10, true},
+		{1, new(int64(20)), 19, 10, 10, true}, // IDs 18, 19 and 20 share a timestamp.
 	} {
 		result, err := reader.EntityKilllist(ctx, "character", 71001, "combined", tc.page, 10, tc.after, 0)
 		if err != nil || len(result.Kills) != tc.n || result.HasMore != tc.more || result.TotalPages != 4 {
@@ -205,6 +206,33 @@ func TestEntityCombinedPageEnrichesOrderedDistinctKills(t *testing.T) {
 	for i, k := range filtered.Kills {
 		if k.KillmailID != int64(16-4*i) || k.VictimCharacterName != "Pilot" || k.FinalBlowCharacterName != "Pilot" {
 			t.Fatalf("filtered loss %d: %+v", i, k)
+		}
+	}
+	lossPage, err := reader.EntityKilllist(ctx, "character", 71002, "losses", 2, 10, nil, 0)
+	if err != nil || len(lossPage.Kills) != 1 || lossPage.Kills[0].KillmailID != 1 || lossPage.Cursor != nil {
+		t.Fatalf("numbered losses: %+v, %v", lossPage, err)
+	}
+	_, err = pool.Exec(ctx, `INSERT INTO killmail_attackers(killmail_id, attacker_index, character_id, killmail_time)
+		VALUES (1001, 0, 71001, '2026-01-02')`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		after   *int64
+		prefix  [3]int64
+		hasMore bool
+	}{
+		{nil, [3]int64{21, 20, 19}, true},               // Skip the orphan before taking the page and its sentinel.
+		{new(int64(1002)), [3]int64{20, 18, 16}, false}, // A missing cursor time only excludes attackers.
+	} {
+		feed, err := reader.EntityKilllist(ctx, "character", 71001, "combined", 1, 10, tc.after, 0)
+		if err != nil || len(feed.Kills) != 10 || feed.HasMore != tc.hasMore {
+			t.Fatalf("combined page with orphan: %+v, %v", feed, err)
+		}
+		for i, id := range tc.prefix {
+			if feed.Kills[i].KillmailID != id {
+				t.Fatalf("row %d: got %d, want %d", i, feed.Kills[i].KillmailID, id)
+			}
 		}
 	}
 }
