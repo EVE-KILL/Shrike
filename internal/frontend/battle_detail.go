@@ -592,11 +592,17 @@ func battleTeamMetrics(d battleDetailData, index int) []battleTeamMetric {
 	return m
 }
 func battleMetadata(v battleDetailView) Metadata {
-	assets := Metadata{Stylesheets: []string{"utilities.css", "utility-page.css", "battle-detail.css", "comment-thread.css"}, ModuleScripts: []string{"battle-detail.js"}, CommentMedia: true, CommentEditor: true}
+	meta := Metadata{Stylesheets: []string{"utilities.css", "utility-page.css", "battle-detail.css"}, ModuleScripts: []string{"battle-detail.js"}}
+	// Only saved reports offer a comments tab, including through fragment navigation.
+	if v.KillmailID == 0 {
+		meta.CommentMedia = true
+		meta.CommentEditor = true
+		meta.Stylesheets = append(meta.Stylesheets, "comment-thread.css")
+	}
 	if v.Failed {
-		assets.Title = "Battle"
-		assets.Description = "View battle report on EVE-KILL."
-		return assets
+		meta.Title = "Battle"
+		meta.Description = "View battle report on EVE-KILL."
+		return meta
 	}
 	title := "Battle in " + v.Data.SystemName + " — " + battleEVEDate(v.Data.Start)
 	description := fmt.Sprintf("%s ships lost and %s ISK destroyed in %s over %s.", fullNumber(float64(v.Data.KillCount)), compactNumber(v.Data.Destroyed), v.Data.SystemName, battleDetailDuration(v.Data.Minutes))
@@ -624,9 +630,16 @@ func battleMetadata(v battleDetailView) Metadata {
 	if len(v.Data.Teams) >= 2 {
 		ogTitle = battleTeamTopName(v.Data.Teams[0]) + " vs " + battleTeamTopName(v.Data.Teams[1]) + " — " + v.Data.SystemName
 	}
-	return Metadata{Title: title, OGTitle: ogTitle, TwitterTitle: baseTitle + " — EVE-KILL", Description: description, CanonicalPath: base, Indexable: v.KillmailID == 0, Image: image, TwitterCard: "summary", CommentMedia: true, CommentEditor: true,
-		Stylesheets: []string{"utilities.css", "utility-page.css", "battle-detail.css", "comment-thread.css"}, ModuleScripts: []string{"battle-detail.js"},
-		StructuredData: map[string]any{"@context": "https://schema.org", "@type": "Event", "name": title, "url": canonicalOrigin + base, "startDate": v.Data.Start, "endDate": v.Data.End, "eventStatus": "https://schema.org/EventCompleted", "eventAttendanceMode": "https://schema.org/OnlineEventAttendanceMode", "location": map[string]any{"@type": "Place", "name": v.Data.SystemName, "url": canonicalOrigin + fmt.Sprintf("/system/%d", v.Data.SystemID)}}}
+	meta.Title = title
+	meta.OGTitle = ogTitle
+	meta.TwitterTitle = baseTitle + " — EVE-KILL"
+	meta.Description = description
+	meta.CanonicalPath = base
+	meta.Indexable = v.KillmailID == 0
+	meta.Image = image
+	meta.TwitterCard = "summary"
+	meta.StructuredData = map[string]any{"@context": "https://schema.org", "@type": "Event", "name": title, "url": canonicalOrigin + base, "startDate": v.Data.Start, "endDate": v.Data.End, "eventStatus": "https://schema.org/EventCompleted", "eventAttendanceMode": "https://schema.org/OnlineEventAttendanceMode", "location": map[string]any{"@type": "Place", "name": v.Data.SystemName, "url": canonicalOrigin + fmt.Sprintf("/system/%d", v.Data.SystemID)}}
+	return meta
 }
 func (s *site) battlePage(w http.ResponseWriter, r *http.Request) {
 	s.pageHandler(func(r *http.Request) (Page, error) {
@@ -639,9 +652,19 @@ func (s *site) battlePage(w http.ResponseWriter, r *http.Request) {
 			return Page{RedirectPath: v.path(v.Tab, url.Values{"killmail": nil})}, nil
 		}
 		s.loadBattleTab(r, &v)
-		return Page{Metadata: battleMetadata(v), Content: battleDetailPage(v), SharedCacheTTL: v.cacheTTL(r)}, nil
+		return Page{Metadata: battleMetadata(v), Content: battleDetailPage(v), SharedCacheTTL: v.cacheTTL(r), compressAnonymous: v.canonicalDetectedReport(r)}, nil
 	}).ServeHTTP(w, r)
 }
+
+func (v battleDetailView) canonicalDetectedReport(r *http.Request) bool {
+	if v.KillmailID == 0 || v.KillmailID != v.ID || v.Failed || v.Error != "" {
+		return false
+	}
+	// Only the generated seed URL qualifies. Filtered, aliased and partially
+	// rendered reports keep their usual representation.
+	return r.URL.RawQuery == "killmail="+strconv.FormatInt(v.ID, 10) && r.URL.RequestURI() == v.path(v.Tab, nil)
+}
+
 func (v battleDetailView) cacheTTL(r *http.Request) time.Duration {
 	if r.URL.RawQuery != "" || r.URL.ForceQuery || v.KillmailID != 0 || v.Failed || v.Error != "" || !v.PreparedReport && v.Tab != "summary" {
 		return 0

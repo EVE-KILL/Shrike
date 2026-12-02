@@ -101,6 +101,12 @@ func TestBattleTabsUseNonSpatialLosses(t *testing.T) {
 		if strings.Contains(path, "/timeline") && !strings.Contains(body, "Avatar") {
 			t.Errorf("%s omitted the selected loss", path)
 		}
+		saved := !strings.Contains(path, "killmail=")
+		for _, marker := range []string{`id="comment-input-template"`, "/comment-thread.css", "/comment-input.css"} {
+			if present := strings.Contains(body, marker); present != saved {
+				t.Errorf("%s: comment asset %q present=%v, want %v", path, marker, present, saved)
+			}
+		}
 	}
 }
 
@@ -228,6 +234,55 @@ func (f *detectedSummaryFixture) KillmailBattleSummary(_ context.Context, seed i
 func (f *detectedSummaryFixture) BattleLosses(context.Context, int64, int64) ([]battle.ReportLoss, error) {
 	f.lossReads++
 	return nil, errors.New("loss data unavailable")
+}
+
+func TestDetectedBattleEncodingKeepsReportsPrivate(t *testing.T) {
+	detail := json.RawMessage(`{"solar_system_name":"Fixture","teams":[{},{}]}`)
+	f := &detectedSummaryFixture{report: api.DetectedBattleSummary{Detail: detail}}
+	handler := New(Options{Production: true, BattleReports: f, ConflictsAPI: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/api/battle/killmail/42" {
+			_, _ = w.Write(detail)
+			return
+		}
+		http.Error(w, "unavailable", http.StatusServiceUnavailable)
+	})})
+	for _, tc := range []struct {
+		path, header, value string
+		encoded             bool
+	}{
+		{"/battle/42?killmail=42", "", "", true},
+		{"/battle/42?killmail=42", "Cookie", "theme=dark", false},
+		{"/battle/42?killmail=42", "Authorization", "Bearer fixture", false},
+		{"/battle/42?killmail=42", "Cache-Control", "no-transform", false},
+		{"/battle/42?killmail=42", "Range", "bytes=0-100", false},
+		{"/battle/42?killmail=42&side=0", "", "", false},
+		{"/battle/42?killmail=42&killmail=42", "", "", false},
+		{"/battle/42?killmail=99", "", "", false},
+		{"/battle/042?killmail=42", "", "", false},
+		{"/battle/42/summary?killmail=42", "", "", false},
+		{"/battle/42?killmail=%34%32", "", "", false},
+		{"/battle/42/intel?killmail=42", "", "", false}, // Tab data unavailable.
+	} {
+		r := httptest.NewRequest(http.MethodGet, canonicalOrigin+tc.path, nil)
+		r.Header.Set("Accept-Encoding", "gzip")
+		if tc.header != "" {
+			r.Header.Set(tc.header, tc.value)
+		}
+		w := httptest.NewRecorder()
+		handler.ServeHTTP(w, r)
+		if w.Code != http.StatusOK || (w.Header().Get("Content-Encoding") == "gzip") != tc.encoded ||
+			!headerHasDirective(w.Header().Values("Cache-Control"), "private") || !headerHasDirective(w.Header().Values("Cache-Control"), "no-store") {
+			t.Errorf("%s %s: status=%d encoding=%q cache=%q", tc.path, tc.header, w.Code, w.Header().Get("Content-Encoding"), w.Header().Get("Cache-Control"))
+		}
+	}
+	f.err = errors.New("detail unavailable")
+	w := httptest.NewRecorder()
+	r := httptest.NewRequest(http.MethodGet, canonicalOrigin+"/battle/99?killmail=99", nil)
+	r.Header.Set("Accept-Encoding", "gzip")
+	handler.ServeHTTP(w, r)
+	if w.Code != http.StatusOK || w.Header().Get("Content-Encoding") != "" || !strings.Contains(w.Body.String(), "Could not generate a battle report") {
+		t.Error("unavailable report should render the unencoded failure page")
+	}
 }
 
 func TestDetectedSummaryReadsFightOnceAndPreservesFiltersAndFallback(t *testing.T) {

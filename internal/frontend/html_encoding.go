@@ -31,11 +31,11 @@ func newHTMLEncoders(limit int) htmlEncoders {
 	return pool
 }
 
-// negotiate handles full, shared HTML documents only. The caller owns any
-// returned buffer until it has written the response.
+// negotiate handles full anonymous HTML documents selected by the renderer.
+// The caller owns any returned buffer until it has written the response.
 func (pool htmlEncoders) negotiate(header http.Header, r *http.Request, body []byte) (*bytes.Buffer, int) {
 	if (r.Method != http.MethodGet && r.Method != http.MethodHead) ||
-		r.URL.RawQuery != "" || r.URL.ForceQuery || header.Get("Content-Encoding") != "" ||
+		header.Get("Content-Encoding") != "" ||
 		header.Get("Content-Range") != "" || header.Get("ETag") != "" ||
 		headerHasDirective(header.Values("Cache-Control"), "no-transform") {
 		return nil, http.StatusOK
