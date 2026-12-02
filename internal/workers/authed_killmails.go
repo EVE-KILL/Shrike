@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"net/http"
 	"time"
 
 	"github.com/eve-kill/shrike/internal/esi"
@@ -39,29 +40,8 @@ type CharacterKillmailWorker struct {
 func (w *CharacterKillmailWorker) Work(ctx context.Context, job *river.Job[queue.CharacterKillmailArgs]) error {
 	id := job.Args.CharacterID
 
-	token, err := w.Deps.usableToken(ctx, id, sso.ScopeCharacterKillmails)
-	if err != nil || token == nil {
-		return err
-	}
-
-	started := time.Now()
-	walk, err := w.Deps.walkKillmails(ctx, token.AccessToken,
-		fmt.Sprintf("/latest/characters/%d/killmails/recent/", id), id, sso.ScopeCharacterKillmails)
-	if err != nil {
-		w.Deps.logKillmailFetch(ctx, id,
-			fmt.Sprintf("/characters/%d/killmails/recent/", id),
-			"character_killmail_fetch", walk, nil, time.Since(started))
-		return err
-	}
-
-	unknown, err := w.Deps.unknownKillmails(ctx, walk.Refs)
-	if err != nil {
-		return err
-	}
-	w.Deps.logKillmailFetch(ctx, id,
-		fmt.Sprintf("/characters/%d/killmails/recent/", id),
-		"character_killmail_fetch", walk, unknown, time.Since(started))
-	return w.Deps.enqueueKillmails(ctx, unknown, token.DelayHours)
+	return w.Deps.fetchRecentKillmails(ctx, id, fmt.Sprintf("/characters/%d/killmails/recent/", id),
+		sso.ScopeCharacterKillmails, "character_killmail_fetch")
 }
 
 // CorporationKillmailWorker reads one corporation's killmails.
@@ -73,43 +53,54 @@ type CorporationKillmailWorker struct {
 func (w *CorporationKillmailWorker) Work(ctx context.Context, job *river.Job[queue.CorporationKillmailArgs]) error {
 	corpID, charID := job.Args.CorporationID, job.Args.CharacterID
 
-	token, err := w.Deps.usableToken(ctx, charID, sso.ScopeCorporationKillmails)
+	return w.Deps.fetchRecentKillmails(ctx, charID, fmt.Sprintf("/corporations/%d/killmails/recent/", corpID),
+		sso.ScopeCorporationKillmails, "corp_killmail_fetch")
+}
+
+func (d *Deps) fetchRecentKillmails(ctx context.Context, characterID int32, endpoint, scope, source string) error {
+	token, err := d.usableToken(ctx, characterID, scope)
 	if err != nil || token == nil {
 		return err
 	}
-
 	started := time.Now()
-	walk, err := w.Deps.walkKillmails(ctx, token.AccessToken,
-		fmt.Sprintf("/latest/corporations/%d/killmails/recent/", corpID),
-		charID, sso.ScopeCorporationKillmails)
+	walk, err := d.walkKillmails(ctx, token.AccessToken, "/latest"+endpoint, characterID, scope)
 	if err != nil {
-		w.Deps.logKillmailFetch(ctx, charID,
-			fmt.Sprintf("/corporations/%d/killmails/recent/", corpID),
-			"corp_killmail_fetch", walk, nil, time.Since(started))
+		d.logKillmailFetch(ctx, characterID, endpoint, source, walk, nil, time.Since(started))
 		return err
 	}
-
-	unknown, err := w.Deps.unknownKillmails(ctx, walk.Refs)
+	unknown, err := d.unknownKillmails(ctx, walk.Refs)
 	if err != nil {
 		return err
 	}
-	w.Deps.logKillmailFetch(ctx, charID,
-		fmt.Sprintf("/corporations/%d/killmails/recent/", corpID),
-		"corp_killmail_fetch", walk, unknown, time.Since(started))
-	return w.Deps.enqueueKillmails(ctx, unknown, token.DelayHours)
+	d.logKillmailFetch(ctx, characterID, endpoint, source, walk, unknown, time.Since(started))
+	if err := d.enqueueKillmails(ctx, unknown, token.DelayHours); err != nil {
+		return err
+	}
+	if walk.Status == http.StatusUnauthorized {
+		// A refresh can finish while this poll is running. Its replacement
+		// poll shares our unique key, so retry if a new bearer is already stored.
+		current, err := d.usableToken(ctx, characterID, scope)
+		if err != nil {
+			return err
+		}
+		if current != nil && current.AccessToken != token.AccessToken {
+			return river.JobSnooze(0)
+		}
+		return river.JobCancel(fmt.Errorf("ESI returned 401 for %s; awaiting next token refresh", endpoint))
+	}
+	return nil
 }
 
 // usableToken loads a token and checks it still carries the scope.
 //
-// Returns nil with no error when there is nothing to do: no token, disabled, or
-// the scope has been locally revoked. All three are ordinary states rather than
-// failures, and none is improved by retrying.
+// The periodic token refresh worker owns rotation and dispatches a new poll
+// with the scopes it obtained. A fetch delayed past expiry can finish now.
 func (d *Deps) usableToken(ctx context.Context, characterID int32, scope string) (*sso.Token, error) {
 	token, err := sso.LoadToken(ctx, d.Pool, characterID)
 	if err != nil || token == nil {
 		return nil, err
 	}
-	if token.Disabled || !token.Has(scope) || token.AccessToken == "" {
+	if token.Disabled || !token.Has(scope) || token.AccessToken == "" || !token.Expiry.After(time.Now()) {
 		return nil, nil
 	}
 	return token, nil
@@ -139,6 +130,11 @@ func (d *Deps) walkKillmails(ctx context.Context, accessToken, path string, char
 			return out, err
 		}
 
+		if res.Status == http.StatusUnauthorized {
+			// Earlier pages still contain valid references. Finish those before
+			// handing the rejected bearer back to the refresh lifecycle.
+			return out, nil
+		}
 		if res.Status == 403 {
 			var err error
 			if scope == sso.ScopeCharacterKillmails {

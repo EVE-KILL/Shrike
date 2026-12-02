@@ -116,6 +116,57 @@ func TestCounterDeltaHandlesStatisticsReset(t *testing.T) {
 	}
 }
 
+func TestTokenHistoryRefreshKeepsDailyCountersCurrent(t *testing.T) {
+	dsn := os.Getenv("TEST_DATABASE_URL")
+	if dsn == "" {
+		t.Skip("requires explicit test database")
+	}
+	ctx := t.Context()
+	cfg, err := pgxpool.ParseConfig(dsn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg.MaxConns = 1 // Keep the fixture's temporary tables on one connection.
+	pool, err := pgxpool.NewWithConfig(ctx, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer pool.Close()
+	if _, err := pool.Exec(ctx, `
+		CREATE TEMP TABLE user_esi_tokens(scopes text[]);
+		CREATE TEMP TABLE esi_request_logs(character_id int, source text, success bool,
+			items_returned int, new_items int, created_at timestamptz);
+		INSERT INTO esi_request_logs VALUES
+			(1, 'character_killmail_fetch', false, 2, 1, now() - interval '2 days'),
+			(1, 'corp_killmail_fetch', true, 4, 2, now()),
+			(2, 'character_killmail_fetch', false, NULL, NULL, now()),
+			(2, 'other_source', false, 100, 100, now());`); err != nil {
+		t.Fatal(err)
+	}
+	c := NewCollector(pool, nil)
+	now := time.Now()
+	c.tokens = c.tokenInfo(ctx, now, 7)
+	wantHistory := ESIFetchPeriod{Total: 3, KillmailsFound: 3, NewKillmails: 3, Failed: 2}
+	if c.tokens == nil || c.tokens.Fetches.AllTime != wantHistory ||
+		c.tokens.Fetches.Last24h != (ESIFetchPeriod{Total: 2, KillmailsFound: 7, NewKillmails: 2, Failed: 1}) {
+		t.Fatalf("initial token history = %+v", c.tokens)
+	}
+	if _, err := pool.Exec(ctx, `INSERT INTO esi_request_logs VALUES
+		(2, 'corp_killmail_fetch', true, 5, 3, now())`); err != nil {
+		t.Fatal(err)
+	}
+	c.tokens = c.tokenInfo(ctx, now.Add(SlowInterval), 8)
+	wantDay := ESIFetchPeriod{Total: 3, KillmailsFound: 8, NewKillmails: 5, Failed: 1}
+	if c.tokens == nil || c.tokens.Fetches.AllTime != wantHistory || c.tokens.Fetches.Last24h != wantDay {
+		t.Fatalf("rolling-day refresh = %+v", c.tokens)
+	}
+	c.tokens = c.tokenInfo(ctx, now.Add(tokenHistoryInterval), 8)
+	wantHistory = ESIFetchPeriod{Total: 4, KillmailsFound: 8, NewKillmails: 6, Failed: 2}
+	if c.tokens == nil || c.tokens.Fetches.AllTime != wantHistory || c.tokens.Fetches.Last24h != wantDay {
+		t.Fatalf("history refresh = %+v", c.tokens)
+	}
+}
+
 // Opt-in because the coverage queries intentionally scan production-shaped
 // data. Run locally with STATUS_INTEGRATION_TEST=1 when changing the collector.
 func TestCollectorAgainstServices(t *testing.T) {

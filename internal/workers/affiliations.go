@@ -8,6 +8,7 @@ import (
 	"github.com/eve-kill/shrike/internal/entities"
 	"github.com/eve-kill/shrike/internal/esi"
 	"github.com/eve-kill/shrike/internal/queue"
+	"github.com/jackc/pgx/v5"
 )
 
 const (
@@ -99,7 +100,9 @@ func affiliationCandidates(
 		activityPredicate = `last_active IS NOT NULL AND last_active >= $1`
 	}
 
-	rows, err := d.Pool.Query(ctx, affiliationCandidateQuery(activityPredicate),
+	// Plan for this tick's cutoffs and limit. A reusable generic plan can walk
+	// millions of dormant characters to find a handful of active ones.
+	rows, err := d.Pool.Query(ctx, affiliationCandidateQuery(activityPredicate), pgx.QueryExecModeExec,
 		activeSince,
 		staleBefore,
 		limit,

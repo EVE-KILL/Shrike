@@ -33,6 +33,7 @@ const (
 	SlowInterval             = 60 * time.Second
 	CoverageInterval         = 15 * time.Minute
 	KillmailCoverageInterval = 10 * time.Minute
+	tokenHistoryInterval     = 15 * time.Minute
 	// Six points describe the five complete one-minute intervals from t-5m to now.
 	databaseHistorySamples = 6
 
@@ -272,17 +273,18 @@ type Collector struct {
 
 	startedAt time.Time
 
-	mu           sync.Mutex
-	queues       map[string]QueueInfo
-	lastQueues   time.Time
-	database     *DatabaseInfo
-	dbSnapshot   *databaseSnapshot
-	dbHistory    []DatabaseHistoryPoint
-	tokens       *ESITokenInfo
-	wallet       *WalletInfo
-	lastSlow     time.Time
-	coverage     *CoverageInfo
-	lastCoverage time.Time
+	mu               sync.Mutex
+	queues           map[string]QueueInfo
+	lastQueues       time.Time
+	database         *DatabaseInfo
+	dbSnapshot       *databaseSnapshot
+	dbHistory        []DatabaseHistoryPoint
+	tokens           *ESITokenInfo
+	lastTokenHistory time.Time
+	wallet           *WalletInfo
+	lastSlow         time.Time
+	coverage         *CoverageInfo
+	lastCoverage     time.Time
 
 	killmailsCovered     int64
 	lastKillmailCoverage time.Time
@@ -338,7 +340,7 @@ func (c *Collector) Collect(ctx context.Context) Status {
 		if db := c.databaseInfo(ctx); db != nil {
 			c.database = db
 		}
-		if tokens := c.tokenInfo(ctx, c.killmailsCovered); tokens != nil {
+		if tokens := c.tokenInfo(ctx, now, c.killmailsCovered); tokens != nil {
 			c.tokens = tokens
 		}
 		if wallet := c.walletInfo(ctx); wallet != nil {
@@ -850,7 +852,7 @@ func (c *Collector) walletInfo(ctx context.Context) *WalletInfo {
 	return out
 }
 
-func (c *Collector) tokenInfo(ctx context.Context, killmailsCovered int64) *ESITokenInfo {
+func (c *Collector) tokenInfo(ctx context.Context, now time.Time, killmailsCovered int64) *ESITokenInfo {
 	out := &ESITokenInfo{}
 	if err := c.Pool.QueryRow(ctx, `
         SELECT count(*),
@@ -870,6 +872,26 @@ func (c *Collector) tokenInfo(ctx context.Context, killmailsCovered int64) *ESIT
 		&out.Tokens.Revoked,
 	); err != nil {
 		return nil
+	}
+
+	out.Fetches.Last24h.KillmailsFound = killmailsCovered
+	// All-time totals require the full fetch history. Between history samples,
+	// the source/time indexes can answer the rolling-day counters on their own.
+	if c.tokens != nil && now.Sub(c.lastTokenHistory) < tokenHistoryInterval {
+		out.Fetches.AllTime = c.tokens.Fetches.AllTime
+		if err := c.Pool.QueryRow(ctx, `
+			SELECT count(*), coalesce(sum(new_items), 0)::bigint,
+			       count(*) FILTER (WHERE NOT success)
+			FROM esi_request_logs
+			WHERE source IN ('character_killmail_fetch', 'corp_killmail_fetch')
+			  AND created_at > now() - interval '24 hours'`).Scan(
+			&out.Fetches.Last24h.Total,
+			&out.Fetches.Last24h.NewKillmails,
+			&out.Fetches.Last24h.Failed,
+		); err != nil {
+			return nil
+		}
+		return out
 	}
 
 	if err := c.Pool.QueryRow(ctx, `
@@ -911,7 +933,7 @@ func (c *Collector) tokenInfo(ctx context.Context, killmailsCovered int64) *ESIT
 	); err != nil {
 		return nil
 	}
-	out.Fetches.Last24h.KillmailsFound = killmailsCovered
+	c.lastTokenHistory = now
 	return out
 }
 

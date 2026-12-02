@@ -3,11 +3,20 @@ package workers
 import (
 	"context"
 	"encoding/json"
+	"errors"
+	"io"
+	"net/http"
+	"os"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/eve-kill/shrike/internal/esi"
 	"github.com/eve-kill/shrike/internal/killmail"
+	"github.com/eve-kill/shrike/internal/queue"
+	"github.com/eve-kill/shrike/internal/sso"
+	"github.com/redis/go-redis/v9"
+	"github.com/riverqueue/river"
 )
 
 func TestAuthenticatedKillmailFetchWritesOperationalLog(t *testing.T) {
@@ -130,5 +139,113 @@ func TestDelayedKillmailAcceptsIntegerHours(t *testing.T) {
 	}
 	if remainingSeconds < 3*60*60-60 || remainingSeconds > 3*60*60 {
 		t.Errorf("remaining delay = %ds, want approximately 3h", remainingSeconds)
+	}
+}
+
+type killmailTestTransport func(*http.Request) (*http.Response, error)
+
+func (f killmailTestTransport) RoundTrip(req *http.Request) (*http.Response, error) { return f(req) }
+
+func TestAuthenticatedKillmailWaitsForRefreshedBearer(t *testing.T) {
+	if os.Getenv("TEST_DATABASE_URL") == "" || os.Getenv("TEST_REDIS_ADDR") == "" {
+		t.Skip("requires disposable PostgreSQL and Redis")
+	}
+	ctx := context.Background()
+	pool := testPool(t)
+	const characterID, corporationID, killID = 2140001001, 2140001002, 2140001003
+	_, err := pool.Exec(ctx, `INSERT INTO users(character_id,character_name,character_owner_hash,session_id)
+		VALUES($1,'Bearer fixture','fixture',gen_random_uuid())`, characterID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		_, err := pool.Exec(ctx, "DELETE FROM users WHERE character_id=$1", characterID)
+		if err != nil {
+			t.Error(err)
+		}
+		_, err = pool.Exec(ctx, "DELETE FROM esi_killmail_delayed WHERE killmail_id=$1", killID)
+		if err != nil {
+			t.Error(err)
+		}
+	})
+	_, err = pool.Exec(ctx, `INSERT INTO user_esi_tokens(character_id,access_token,refresh_token,token_expiry,scopes,delay)
+		VALUES($1,'expired','fixture',now()-interval '1 minute',$2,1)`, characterID, []string{sso.ScopeCharacterKillmails, sso.ScopeCorporationKillmails})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The production ESI client uses disposable Redis for its budgets; the
+	// transport below handles every ESI call in-process.
+	rdb := redis.NewClient(&redis.Options{Addr: os.Getenv("TEST_REDIS_ADDR"), DB: 11, MaxRetries: -1})
+	t.Cleanup(func() { _ = rdb.Close() })
+	client := esi.NewForTest("https://offline.invalid", "worker-test", rdb, rdb)
+	deps := &Deps{Pool: pool, ESI: client}
+	pilot := &CharacterKillmailWorker{Deps: deps}
+	corp := &CorporationKillmailWorker{Deps: deps}
+	corpJob := &river.Job[queue.CorporationKillmailArgs]{Args: queue.CorporationKillmailArgs{CharacterID: characterID, CorporationID: corporationID}}
+	client.HTTP.Transport = killmailTestTransport(func(*http.Request) (*http.Response, error) {
+		t.Fatal("sent a request with an expired bearer")
+		return nil, nil
+	})
+	if err := pilot.Work(ctx, &river.Job[queue.CharacterKillmailArgs]{Args: queue.CharacterKillmailArgs{CharacterID: characterID}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := corp.Work(ctx, corpJob); err != nil {
+		t.Fatal(err)
+	}
+
+	setBearer := func(bearer string) {
+		t.Helper()
+		if _, err := pool.Exec(ctx, "UPDATE user_esi_tokens SET access_token=$1,token_expiry=now()+interval '20 minutes' WHERE character_id=$2", bearer, characterID); err != nil {
+			t.Fatal(err)
+		}
+	}
+	response := func(code int, body string) *http.Response {
+		return &http.Response{StatusCode: code, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(body))}
+	}
+	setBearer("rejected")
+	calls := 0
+	client.HTTP.Transport = killmailTestTransport(func(req *http.Request) (*http.Response, error) {
+		calls++
+		if req.Header.Get("Authorization") != "Bearer rejected" {
+			t.Fatal("unexpected bearer")
+		}
+		if req.URL.Query().Get("page") == "1" {
+			res := response(200, `[{"killmail_id":2140001003,"killmail_hash":"test-hash"}]`)
+			res.Header.Set("X-Pages", "2")
+			return res, nil
+		}
+		return response(401, "{}"), nil
+	})
+	if _, ok := errors.AsType[*river.JobCancelError](corp.Work(ctx, corpJob)); !ok || calls != 2 {
+		t.Fatalf("rejected bearer must finish its poll after 2 requests; calls=%d cancelled=%v", calls, ok)
+	}
+	var recorded, delayed bool
+	if err := pool.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM esi_request_logs WHERE character_id=$1 AND status_code=401 AND NOT success AND new_items=1),
+		EXISTS(SELECT 1 FROM esi_killmail_delayed WHERE killmail_id=$2)`, characterID, killID).Scan(&recorded, &delayed); err != nil || !recorded || !delayed {
+		t.Fatalf("partial page: ledger=%v delayed=%v err=%v", recorded, delayed, err)
+	}
+
+	client.HTTP.Transport = killmailTestTransport(func(req *http.Request) (*http.Response, error) {
+		switch req.Header.Get("Authorization") {
+		case "Bearer rejected":
+			// A concurrent refresh stored its replacement while ESI was responding.
+			setBearer("replacement")
+			return response(401, "{}"), nil
+		case "Bearer replacement":
+			return response(200, "[]"), nil
+		default:
+			t.Fatal("unexpected bearer")
+			return nil, nil
+		}
+	})
+	if snooze, ok := errors.AsType[*river.JobSnoozeError](corp.Work(ctx, corpJob)); !ok || snooze.Duration != 0 {
+		t.Fatalf("expected immediate handoff to replacement bearer; got %v", snooze)
+	}
+	if err := corp.Work(ctx, corpJob); err != nil {
+		t.Fatal(err)
+	}
+	token, err := sso.LoadToken(ctx, pool, characterID)
+	if err != nil || token == nil || token.Disabled || len(token.RevokedScopes) != 0 || token.CharacterFailureCount != 0 {
+		t.Fatalf("401 changed grant state or failed to reload: %v", err)
 	}
 }
