@@ -66,6 +66,9 @@ type Config struct {
 	// When set it takes precedence over the legacy B2 image bucket.
 	ImageStoragePath string
 
+	// FrontendAssetArchivePath is the shared directory for immutable frontend releases.
+	FrontendAssetArchivePath string
+
 	// ImageCacheBytes bounds the encoded-response LRU owned by `shrike serve`.
 	// It is a ceiling, not a reservation, and is deliberately not used by
 	// workers or import commands.
@@ -195,6 +198,7 @@ func Load(explicitPath string) (*Config, error) {
 	c.B2KeyID = get("B2KeyID", "B2_KEY_ID", "")
 	c.B2AppKey = get("B2AppKey", "B2_APP_KEY", "")
 	c.ImageStoragePath = get("ImageStoragePath", "IMAGE_STORAGE_PATH", "")
+	c.FrontendAssetArchivePath = get("FrontendAssetArchivePath", "FRONTEND_ASSET_ARCHIVE_PATH", "")
 	c.ImageCacheBytes = getInt64(
 		"ImageCacheBytes",
 		"IMAGE_CACHE_BYTES",

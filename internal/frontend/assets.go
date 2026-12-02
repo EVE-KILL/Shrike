@@ -135,7 +135,7 @@ func assetURL(name string) string {
 	return "/assets/" + loadAssets().revision + "/" + name
 }
 
-func serveAsset(w http.ResponseWriter, r *http.Request) {
+func (s *site) serveAsset(w http.ResponseWriter, r *http.Request) {
 	name := strings.TrimPrefix(r.URL.Path, "/assets/")
 	manifest := loadAssets()
 	versioned := strings.HasPrefix(name, manifest.revision+"/")
@@ -144,6 +144,9 @@ func serveAsset(w http.ResponseWriter, r *http.Request) {
 	}
 	file, exists := manifest.files[name]
 	if !exists || !fs.ValidPath(name) {
+		if !versioned && s.options.AssetArchive.serve(w, r, name) {
+			return
+		}
 		w.Header().Set("Cache-Control", "no-store")
 		http.NotFound(w, r)
 		return

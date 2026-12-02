@@ -86,6 +86,20 @@ Do not make the release workflow edit Helm values.
 
 Do not make the release workflow contact the production cluster.
 
+## Keep existing frontend asset URLs available
+
+Mount a persistent directory shared by every `shrike serve` replica and set
+`FRONTEND_ASSET_ARCHIVE_PATH` to its mount path. The service user needs read
+and write access. Before accepting requests each replica publishes the exact
+assets referenced by its HTML into that directory. A revision appears
+atomically once all its files are ready. Replicas then serve older revisions
+from the same directory, including during rolling updates. Releases with
+identical frontend assets reuse their existing revision.
+
+Keep published revisions for at least the one-year immutable cache lifetime
+after the last release that references them. Include the directory in backups
+if it contains revisions needed by clients.
+
 ## Verification
 
 1. Open the tag run in GitHub Actions.

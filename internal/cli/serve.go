@@ -76,6 +76,13 @@ func runSite(cmd *cobra.Command, mode siteMode, portFlag int) error {
 	}
 
 	return RunService(cmd, mode.Name, func(ctx context.Context) error {
+		assetArchive, err := frontend.OpenAssetArchive(cfg.FrontendAssetArchivePath)
+		if err != nil {
+			return fmt.Errorf("prepare frontend asset archive: %w", err)
+		}
+		if assetArchive != nil {
+			defer func() { _ = assetArchive.Close() }()
+		}
 		domainAssets, err := newDomainAssetStorage(cfg)
 		if err != nil {
 			return err
@@ -165,7 +172,7 @@ func runSite(cmd *cobra.Command, mode siteMode, portFlag int) error {
 		surfaces := map[string]http.Handler{
 			ingress.SurfaceSameOrigin: siteHandler,
 			ingress.SurfaceWS:         wsServer,
-			ingress.SurfaceFrontend:   withRequestDeadline(ctx, frontend.New(frontend.Options{Production: cfg.IsProduction(), Homepage: apiService.Homepage(), Entities: apiService.Homepage(), Universe: apiService.Homepage(), Wallet: apiService.Homepage(), Legacy: apiService.Homepage(), Rankings: apiService.Homepage(), Statistics: apiService.Homepage(), Scans: apiService.Homepage(), Coalitions: apiService.Homepage(), Wars: apiService.Homepage(), FactionWars: apiService.Homepage(), BattleGenerator: apiService.Homepage(), BattleReports: apiService.Homepage(), Killmail: apiService.Homepage(), Blog: blogReader, BlogPreviewAPI: apiService.Site(), CommentsAPI: apiService.Site(), SitemapAPI: apiService.Site(), CampaignsAPI: apiService.Site(), Sessions: apiService.Session(), AccountAPI: apiService.Site(), ConflictsAPI: apiService.Site(), FittingsAPI: apiService.Site(), RoamReports: blogReader, AdvancedSearch: apiService.Homepage()}), 30*time.Second),
+			ingress.SurfaceFrontend:   withRequestDeadline(ctx, frontend.New(frontend.Options{Production: cfg.IsProduction(), AssetArchive: assetArchive, Homepage: apiService.Homepage(), Entities: apiService.Homepage(), Universe: apiService.Homepage(), Wallet: apiService.Homepage(), Legacy: apiService.Homepage(), Rankings: apiService.Homepage(), Statistics: apiService.Homepage(), Scans: apiService.Homepage(), Coalitions: apiService.Homepage(), Wars: apiService.Homepage(), FactionWars: apiService.Homepage(), BattleGenerator: apiService.Homepage(), BattleReports: apiService.Homepage(), Killmail: apiService.Homepage(), Blog: blogReader, BlogPreviewAPI: apiService.Site(), CommentsAPI: apiService.Site(), SitemapAPI: apiService.Site(), CampaignsAPI: apiService.Site(), Sessions: apiService.Session(), AccountAPI: apiService.Site(), ConflictsAPI: apiService.Site(), FittingsAPI: apiService.Site(), RoamReports: blogReader, AdvancedSearch: apiService.Homepage()}), 30*time.Second),
 		}
 
 		for name, handler := range surfaces {

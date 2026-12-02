@@ -15,7 +15,7 @@ func TestConfigurableLucideIconsUseSmallImmutableAssetsAndKeepSharedSprite(t *te
 		t.Fatal("configurable icon has no asset")
 	}
 	w := httptest.NewRecorder()
-	serveAsset(w, httptest.NewRequest("GET", strings.TrimSuffix(href, "#icon"), nil))
+	new(site).serveAsset(w, httptest.NewRequest("GET", strings.TrimSuffix(href, "#icon"), nil))
 	if w.Code != 200 || !strings.Contains(w.Header().Get("Cache-Control"), "immutable") || !strings.Contains(w.Header().Get("Content-Type"), "image/svg+xml") || !strings.Contains(w.Body.String(), `<symbol id="icon" viewBox="0 0 24 24">`) {
 		t.Fatal("individual icon transport failed")
 	}
@@ -24,7 +24,7 @@ func TestConfigurableLucideIconsUseSmallImmutableAssetsAndKeepSharedSprite(t *te
 	}
 	for _, path := range []string{"/assets/" + loadAssets().revision + "/lucide/unknown-fixture-icon.svg", "/assets/" + loadAssets().revision + "/lucide-icons.json"} {
 		w = httptest.NewRecorder()
-		serveAsset(w, httptest.NewRequest("GET", path, nil))
+		new(site).serveAsset(w, httptest.NewRequest("GET", path, nil))
 		if w.Code != 404 {
 			t.Fatal("unknown icon or source collection exposed")
 		}

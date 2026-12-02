@@ -16,6 +16,7 @@ import (
 
 // Options contains deployment policy, not request-derived site identity.
 type Options struct {
+	AssetArchive    *AssetArchive
 	Production      bool
 	Homepage        HomepageReader
 	Entities        EntityReader
@@ -260,7 +261,7 @@ func New(options Options) http.Handler {
 	}}
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /_fragments/account", s.accountFragment)
-	mux.HandleFunc("GET /assets/", serveAsset)
+	mux.HandleFunc("GET /assets/", s.serveAsset)
 	mux.HandleFunc("GET /robots.txt", s.robots)
 	mux.HandleFunc("GET /sitemap.xml", s.sitemap)
 	mux.HandleFunc("GET /sitemap_index.xml", s.sitemapIndex)
@@ -272,7 +273,7 @@ func New(options Options) http.Handler {
 	mux.HandleFunc("GET /icon.png", func(w http.ResponseWriter, r *http.Request) {
 		assetRequest := r.Clone(r.Context())
 		assetRequest.URL.Path = "/assets/icon.png"
-		serveAsset(w, assetRequest)
+		s.serveAsset(w, assetRequest)
 	})
 	mux.HandleFunc("GET /mcp.txt", s.mcpGuide)
 	mux.HandleFunc("GET /llms.txt", s.mcpGuide)
