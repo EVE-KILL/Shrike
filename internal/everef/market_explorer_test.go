@@ -53,9 +53,13 @@ func TestMarketOrderRowRejectsInvalidIdentityAndPrice(t *testing.T) {
 	}
 }
 
-func TestSourceIdentityComparisonIncludesFallbackMetadata(t *testing.T) {
-	stamp := time.Date(2026, 9, 3, 13, 49, 53, 0, time.UTC)
-	if !sameTime(&stamp, &stamp) || sameTime(&stamp, nil) || sameTime(nil, &stamp) {
-		t.Error("sameTime does not preserve nil/equality semantics")
+func TestOnlyStrongMarketETagsAreSentToPublisher(t *testing.T) {
+	for _, invalid := range []string{"", "*", "sha256:0123", `W/"weak"`, `"first","second"`, `"bad space"`} {
+		if strongMarketETag(invalid) {
+			t.Errorf("accepted %q as a strong entity tag", invalid)
+		}
+	}
+	if !strongMarketETag(`"published-snapshot"`) {
+		t.Fatal("publisher's strong ETag was rejected")
 	}
 }

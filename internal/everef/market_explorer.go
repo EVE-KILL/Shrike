@@ -3,7 +3,6 @@ package everef
 import (
 	"context"
 	"encoding/csv"
-	"errors"
 	"fmt"
 	"io"
 	"strconv"
@@ -38,79 +37,7 @@ var marketExplorerHistoryColumns = []string{
 // latest object has changed. The replacement and source-file bookmark commit
 // together; a failed parse leaves both the old book and old bookmark intact.
 func ImportMarketOrders(ctx context.Context, pool *pgxpool.Pool, client *Client, force bool) (Result, error) {
-	start := time.Now()
-	res := Result{Name: marketOrdersDataset}
-	url := client.url(marketOrdersLatestPath)
-	meta, err := client.Metadata(ctx, url)
-	if err != nil {
-		return res, err
-	}
-	if !force {
-		unchanged, err := marketSourceUnchanged(ctx, pool, marketOrdersLatestPath, meta)
-		if err != nil {
-			return res, err
-		}
-		if unchanged {
-			res.Skipped = 1
-			res.Elapsed = time.Since(start).Round(time.Millisecond).String()
-			return res, nil
-		}
-	}
-
-	snapshotAt := time.Now().UTC()
-	if meta.LastModified != nil {
-		snapshotAt = *meta.LastModified
-	}
-
-	conn, err := pool.Acquire(ctx)
-	if err != nil {
-		return res, err
-	}
-	defer conn.Release()
-	tx, err := conn.Begin(ctx)
-	if err != nil {
-		return res, err
-	}
-	defer tx.Rollback(ctx) //nolint:errcheck
-
-	const staging = "everef_staging_market_orders"
-	if err := pgbulk.StagingTx(ctx, tx, staging, "market_orders"); err != nil {
-		return res, err
-	}
-	w := pgbulk.NewCopier(ctx, tx, staging, marketOrderColumns)
-	err = client.Stream(ctx, url, func(r io.Reader) error {
-		return parseMarketOrders(r, snapshotAt, w)
-	})
-	if err != nil {
-		return res, err
-	}
-	if err := w.Flush(); err != nil {
-		return res, err
-	}
-	if w.Written() == 0 {
-		return res, fmt.Errorf("market order snapshot is empty — refusing to replace the current book")
-	}
-
-	if _, err := tx.Exec(ctx, `TRUNCATE market_orders`); err != nil {
-		return res, fmt.Errorf("clear market orders: %w", err)
-	}
-	if _, err := tx.Exec(ctx, `
-		INSERT INTO market_orders (`+strings.Join(marketOrderColumns, ", ")+`)
-		SELECT DISTINCT ON (order_id) `+strings.Join(marketOrderColumns, ", ")+`
-		FROM `+staging+` ORDER BY order_id`); err != nil {
-		return res, fmt.Errorf("replace market orders: %w", err)
-	}
-	if err := recordMarketSource(ctx, tx, marketOrdersLatestPath, marketOrdersDataset, meta, &snapshotAt, w.Written()); err != nil {
-		return res, err
-	}
-	if err := tx.Commit(ctx); err != nil {
-		return res, err
-	}
-
-	res.Seen = w.Written()
-	res.Rows = w.Written()
-	res.Elapsed = time.Since(start).Round(time.Millisecond).String()
-	return res, nil
+	return importMarketSnapshot(ctx, pool, client, marketOrdersLatestPath, marketOrdersDataset, time.Time{}, force)
 }
 
 func parseMarketOrders(r io.Reader, snapshotAt time.Time, w *pgbulk.Copier) error {
@@ -185,83 +112,12 @@ func marketOrderRow(rec []string, idx map[string]int, snapshotAt time.Time) ([]a
 
 // ImportMarketHistoryDay replaces one all-region day if its object changed.
 func ImportMarketHistoryDay(ctx context.Context, pool *pgxpool.Pool, client *Client, date string, force bool) (Result, error) {
-	start := time.Now()
-	res := Result{Name: date}
 	day, err := time.Parse(dateLayout, date)
 	if err != nil {
-		return res, fmt.Errorf("invalid date %q: expected YYYY-MM-DD", date)
+		return Result{Name: date}, fmt.Errorf("invalid date %q: expected YYYY-MM-DD", date)
 	}
 	path := fmt.Sprintf("%s/%d/market-history-%s.csv.bz2", marketHistoryPath, day.Year(), date)
-	url := client.url(path)
-	meta, err := client.Metadata(ctx, url)
-	if errors.Is(err, ErrNotPublished) {
-		res.Missing = true
-		res.Elapsed = time.Since(start).Round(time.Millisecond).String()
-		return res, nil
-	}
-	if err != nil {
-		return res, err
-	}
-	if !force {
-		unchanged, err := marketSourceUnchanged(ctx, pool, path, meta)
-		if err != nil {
-			return res, err
-		}
-		if unchanged {
-			res.Skipped = 1
-			res.Elapsed = time.Since(start).Round(time.Millisecond).String()
-			return res, nil
-		}
-	}
-
-	conn, err := pool.Acquire(ctx)
-	if err != nil {
-		return res, err
-	}
-	defer conn.Release()
-	tx, err := conn.Begin(ctx)
-	if err != nil {
-		return res, err
-	}
-	defer tx.Rollback(ctx) //nolint:errcheck
-	const staging = "everef_staging_market_history"
-	if err := pgbulk.StagingTx(ctx, tx, staging, "market_region_history"); err != nil {
-		return res, err
-	}
-	w := pgbulk.NewCopier(ctx, tx, staging, marketExplorerHistoryColumns)
-	err = client.Stream(ctx, url, func(r io.Reader) error {
-		return parseMarketExplorerHistory(r, date, w)
-	})
-	if err != nil {
-		return res, err
-	}
-	if err := w.Flush(); err != nil {
-		return res, err
-	}
-	if w.Written() == 0 {
-		return res, fmt.Errorf("market history %s is empty — refusing to replace the stored day", date)
-	}
-	if _, err := tx.Exec(ctx, `DELETE FROM market_region_history WHERE date = $1`, day); err != nil {
-		return res, err
-	}
-	if _, err := tx.Exec(ctx, pgbulk.MergeSQL(
-		"market_region_history", staging, marketExplorerHistoryColumns,
-		[]string{"type_id", "region_id", "date"}, pgbulk.DoUpdate,
-	)); err != nil {
-		return res, fmt.Errorf("replace market history %s: %w", date, err)
-	}
-	fileTime := day.UTC()
-	if err := recordMarketSource(ctx, tx, path, marketHistoryDataset, meta, &fileTime, w.Written()); err != nil {
-		return res, err
-	}
-	if err := tx.Commit(ctx); err != nil {
-		return res, err
-	}
-
-	res.Seen = w.Written()
-	res.Rows = w.Written()
-	res.Elapsed = time.Since(start).Round(time.Millisecond).String()
-	return res, nil
+	return importMarketSnapshot(ctx, pool, client, path, marketHistoryDataset, day, force)
 }
 
 func parseMarketExplorerHistory(r io.Reader, expectedDate string, w *pgbulk.Copier) error {
@@ -308,8 +164,8 @@ func parseMarketExplorerHistory(r io.Reader, expectedDate string, w *pgbulk.Copi
 	}
 }
 
-// ReconcileMarketHistory checks the rolling window and downloads only new or
-// changed objects. It also enforces the database retention boundary.
+// ReconcileMarketHistory checks the rolling window, imports changed objects,
+// and enforces the database retention boundary.
 func ReconcileMarketHistory(ctx context.Context, pool *pgxpool.Pool, client *Client, days int, force bool, progress func(Result)) (Result, error) {
 	start := time.Now()
 	total := Result{Name: marketHistoryDataset}
@@ -339,33 +195,20 @@ func ReconcileMarketHistory(ctx context.Context, pool *pgxpool.Pool, client *Cli
 		}
 	}
 	cutoff := today.AddDate(0, 0, -days).Format(dateLayout)
-	tag, err := pool.Exec(ctx, `DELETE FROM market_region_history WHERE date < $1::date`, cutoff)
+	// A later backfill must download a purged day even if its upstream file
+	// still has the same validator. Drop its bookmark with its rows.
+	tag, err := pool.Exec(ctx, `
+		WITH expired_sources AS (
+			DELETE FROM market_source_files
+			WHERE dataset = $2 AND file_time < ($1::date::timestamp AT TIME ZONE 'UTC')
+		)
+		DELETE FROM market_region_history WHERE date < $1::date`, cutoff, marketHistoryDataset)
 	if err != nil {
 		return total, err
 	}
 	total.Related = tag.RowsAffected()
 	total.Elapsed = time.Since(start).Round(time.Millisecond).String()
 	return total, nil
-}
-
-func marketSourceUnchanged(ctx context.Context, pool *pgxpool.Pool, path string, meta FileMetadata) (bool, error) {
-	var etag *string
-	var size int64
-	var modified *time.Time
-	err := pool.QueryRow(ctx, `
-		SELECT etag, size_bytes, source_last_modified
-		FROM market_source_files WHERE source_path = $1`, path).Scan(&etag, &size, &modified)
-	if errors.Is(err, pgx.ErrNoRows) {
-		return false, nil
-	}
-	if err != nil {
-		return false, err
-	}
-	storedETag := ""
-	if etag != nil {
-		storedETag = *etag
-	}
-	return storedETag == meta.ETag && size == meta.Size && sameTime(modified, meta.LastModified), nil
 }
 
 func recordMarketSource(ctx context.Context, tx pgx.Tx, path, dataset string, meta FileMetadata, fileTime *time.Time, rows int64) error {
@@ -449,11 +292,4 @@ func nullString(value string) any {
 		return nil
 	}
 	return value
-}
-
-func sameTime(left, right *time.Time) bool {
-	if left == nil || right == nil {
-		return left == nil && right == nil
-	}
-	return left.Equal(*right)
 }

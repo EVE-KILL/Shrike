@@ -107,15 +107,19 @@ func (c *Client) Metadata(ctx context.Context, url string) (FileMetadata, error)
 		return meta, fmt.Errorf("HEAD %s: HTTP %d", url, resp.StatusCode)
 	}
 
+	return responseMetadata(url, resp), nil
+}
+
+func responseMetadata(url string, resp *http.Response) FileMetadata {
+	meta := FileMetadata{URL: url, Size: resp.ContentLength}
 	meta.ETag = strings.TrimSpace(resp.Header.Get("ETag"))
-	meta.Size = resp.ContentLength
 	if value := resp.Header.Get("Last-Modified"); value != "" {
 		if parsed, parseErr := http.ParseTime(value); parseErr == nil {
 			parsed = parsed.UTC()
 			meta.LastModified = &parsed
 		}
 	}
-	return meta, nil
+	return meta
 }
 
 // get performs a GET and hands the caller the open body.
