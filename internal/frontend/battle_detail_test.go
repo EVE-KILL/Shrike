@@ -273,3 +273,26 @@ func TestDetectedSummaryReadsFightOnceAndPreservesFiltersAndFallback(t *testing.
 		t.Fatalf("partial failure lost the independent detail path: %d", w.Code)
 	}
 }
+
+func TestBattleMetadataLinksToTheRequestedFight(t *testing.T) {
+	site := New(Options{Production: true, ConflictsAPI: http.NotFoundHandler(), BattleReports: battleReportFixture{
+		report: api.PreparedBattleReport{Detail: json.RawMessage(`{"battle_id":42,"solar_system_id":30000142,"solar_system_name":"Jita","start_time":"2026-04-06T16:00:00Z","end_time":"2026-04-06T16:03:00Z","teams":[{"team_index":0},{"team_index":1}]}`)},
+	}})
+	for _, tc := range []struct {
+		path, canonical, robots string
+	}{
+		{"/battle/42?at=123&killmail=99", "/battle/42?killmail=99", "noindex, nofollow"},
+		{"/battle/42?utm_source=shared", "/battle/42", "index, follow"},
+	} {
+		w := httptest.NewRecorder()
+		site.ServeHTTP(w, httptest.NewRequest(http.MethodGet, canonicalOrigin+tc.path, nil))
+		want := canonicalOrigin + tc.canonical
+		html := w.Body.String()
+		if w.Code != 200 || w.Header().Get("X-Robots-Tag") != tc.robots ||
+			!strings.Contains(html, `rel="canonical" href="`+want+`"`) ||
+			!strings.Contains(html, `property="og:url" content="`+want+`"`) ||
+			!strings.Contains(html, `"url":"`+want+`"`) {
+			t.Errorf("%s returned %d and robots %q; expected all three metadata URLs to be %s", tc.path, w.Code, w.Header().Get("X-Robots-Tag"), want)
+		}
+	}
+}

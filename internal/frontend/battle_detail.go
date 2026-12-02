@@ -608,6 +608,10 @@ func battleMetadata(v battleDetailView) Metadata {
 		image = battleAllianceImage(v.Data.Teams[0].Alliances[0], 256)
 	}
 	base := fmt.Sprintf("/battle/%d", v.ID)
+	if v.KillmailID != 0 {
+		// The seed identifies a detected fight. Its bare path addresses a saved report.
+		base += "?killmail=" + strconv.FormatInt(v.KillmailID, 10)
+	}
 	baseTitle := title
 	if v.Tab != "summary" {
 		for _, tab := range battleTabs {
