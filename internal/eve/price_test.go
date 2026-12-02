@@ -102,10 +102,7 @@ func TestNewCacheTolerAtesMissingMaps(t *testing.T) {
 	}
 }
 
-// The TypeScript parser always prices against The Forge (Jita). The table can
-// hold more regions, so omitting that predicate silently values a kill from
-// whichever region happened to have the newest row.
-func TestPricesUseTheForgeAndPreserveZeroAverages(t *testing.T) {
+func TestHistoricalMarketPrices(t *testing.T) {
 	pool := isolatedPricePool(t)
 	ctx := context.Background()
 
@@ -114,42 +111,57 @@ func TestPricesUseTheForgeAndPreserveZeroAverages(t *testing.T) {
 			type_id integer NOT NULL,
 			region_id integer NOT NULL,
 			date date NOT NULL,
-			average double precision
+			average double precision,
+			PRIMARY KEY (type_id, region_id, date)
 		) ON COMMIT PRESERVE ROWS;
 		INSERT INTO prices (type_id, region_id, date, average) VALUES
+			(42, 10000002, '2026-07-18', 80),
 			(42, 10000002, '2026-07-20', 100),
+			(42, 10000002, '2026-07-22', 500),
 			(42, 10000043, '2026-07-21', 999),
-			(43, 10000002, '2026-07-20', 0);
+			(43, 10000002, '2026-07-20', 100),
+			(43, 10000002, '2026-07-21', 0),
+			(44, 10000002, '2026-07-19', 25),
+			(44, 10000002, '2026-07-21', NULL),
+			(45, 10000002, '2026-07-22', 50),
+			(46, 10000043, '2026-07-20', 60);
 	`); err != nil {
 		t.Fatalf("seed temporary prices: %v", err)
 	}
 
 	cache := NewCache(CacheData{})
 	prices := NewPrices(pool, cache)
-	day, err := prices.On(ctx, "2026-07-21", []int32{42, 43})
+	requested := []int32{47, 42, 43, 42, 44, 45, 46}
+	day, err := prices.On(ctx, "2026-07-21", requested)
 	if err != nil {
 		t.Fatalf("On: %v", err)
 	}
-	if got := day.Of(42); got != 100 {
-		t.Errorf("type 42 price = %v, want The Forge value 100", got)
-	}
-	if got := day.Of(43); got != 0 {
-		t.Errorf("type 43 price = %v, want stored zero average", got)
-	}
-
 	snapshotPrices := NewPrices(pool, cache)
 	if _, err := snapshotPrices.Snapshot(ctx, "2026-07-21"); err != nil {
 		t.Fatalf("Snapshot: %v", err)
 	}
-	snapshot, err := snapshotPrices.On(ctx, "2026-07-21", []int32{42, 43})
+	snapshot, err := snapshotPrices.On(ctx, "2026-07-21", requested)
 	if err != nil {
 		t.Fatalf("On after Snapshot: %v", err)
 	}
-	if got := snapshot.Of(42); got != 100 {
-		t.Errorf("snapshot type 42 price = %v, want The Forge value 100", got)
-	}
-	if got := snapshot.Of(43); got != 0 {
-		t.Errorf("snapshot type 43 price = %v, want stored zero average", got)
+	for _, tc := range []struct {
+		id       int32
+		on, snap float64
+	}{
+		{42, 100, 100}, // latest Forge row before cutoff
+		{43, 0, 0},     // zero average on cutoff
+		// On uses the latest observation. Snapshot uses the latest non-NULL average.
+		{44, FallbackPrice, 25},
+		{45, FallbackPrice, FallbackPrice}, // only a future row
+		{46, FallbackPrice, FallbackPrice}, // only another region
+		{47, FallbackPrice, FallbackPrice}, // no history
+	} {
+		if got := day.Of(tc.id); got != tc.on {
+			t.Errorf("On type %d = %v, want %v", tc.id, got, tc.on)
+		}
+		if got := snapshot.Of(tc.id); got != tc.snap {
+			t.Errorf("Snapshot type %d = %v, want %v", tc.id, got, tc.snap)
+		}
 	}
 }
 

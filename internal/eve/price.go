@@ -131,16 +131,18 @@ func (p *Prices) On(ctx context.Context, date string, typeIDs []int32) (*Day, er
 		return d, nil
 	}
 
-	// One row per type: the most recent average at or before the kill date.
-	// The region is not filtered because the importer only ever stores The
-	// Forge — the table is Jita by construction.
+	// Stop at the latest Forge observation for each missing type. A type can
+	// have years of daily prices before the requested date.
 	rows, err := p.pool.Query(ctx, `
-        SELECT DISTINCT ON (type_id) type_id, average
-        FROM prices
-        WHERE type_id = ANY($1::int[])
-          AND region_id = $3
-          AND date <= $2::date
-        ORDER BY type_id, date DESC`, missing, date, forgeRegionID)
+        SELECT requested.type_id, latest.average
+        FROM unnest($1::int[]) AS requested(type_id)
+        CROSS JOIN LATERAL (
+            SELECT p.average
+            FROM prices p
+            WHERE p.type_id = requested.type_id AND p.region_id = $3 AND p.date <= $2::date
+            ORDER BY p.date DESC
+            LIMIT 1
+        ) latest`, missing, date, forgeRegionID)
 	if err != nil {
 		return nil, err
 	}
