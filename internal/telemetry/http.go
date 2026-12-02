@@ -27,6 +27,15 @@ type requestState struct {
 	htmlEncoding      string
 	htmlRenderedBytes int
 	htmlEncoderBusy   bool
+	battleRenderWait  time.Duration
+}
+
+// RecordBattleRenderWait adds the admission delay to the existing HTTP
+// completion event for a request that occupied the detection waiting slot.
+func RecordBattleRenderWait(ctx context.Context, waited time.Duration) {
+	if state := requestStateFrom(ctx); state != nil && state.surface == "frontend" {
+		state.battleRenderWait = waited
+	}
 }
 
 func requestStateFrom(ctx context.Context) *requestState {
@@ -147,6 +156,9 @@ func HTTP(surface string, next http.Handler) http.Handler {
 				event.Str("html_encoding", state.htmlEncoding).
 					Int("html_rendered_bytes", state.htmlRenderedBytes).
 					Bool("html_encoder_busy", state.htmlEncoderBusy)
+			}
+			if state.battleRenderWait > 0 {
+				event.Dur("battle_render_wait_ms", state.battleRenderWait)
 			}
 			event.Str("operation", "http.request").Str("surface", surface).
 				Str("method", r.Method).Str("route", state.route).Int("status", metrics.Code).
