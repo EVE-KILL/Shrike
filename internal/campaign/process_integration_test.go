@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"os"
+	"slices"
 	"testing"
 	"time"
 
@@ -220,5 +221,78 @@ func TestProcessCampaignAggregatesCompleteScopedSet(t *testing.T) {
 	}
 	if stats.Totals.KillCount != 2 || stats.Totals.IskDestroyed != 200 {
 		t.Errorf("stats totals = %+v, want 2 killmails worth 200", stats.Totals)
+	}
+}
+
+func TestCampaignAttackerMasksAndParticipantFootprint(t *testing.T) {
+	ctx := context.Background()
+	tx, err := campaignTestPool(t).Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback(ctx) //nolint:errcheck // discard the fixture
+
+	_, err = tx.Exec(ctx, `
+        CREATE TEMP TABLE campaign_scratch_killmails (LIKE public.campaign_scratch_killmails INCLUDING DEFAULTS);
+        CREATE TEMP TABLE killmail_attackers (LIKE public.killmail_attackers INCLUDING DEFAULTS);
+        CREATE TEMP TABLE campaign_side_entities (LIKE public.campaign_side_entities INCLUDING DEFAULTS);
+
+        INSERT INTO campaign_side_entities (id,campaign_id,side_index,entity_type,entity_id) VALUES
+          (1,'scope',2,0,11), (2,'scope',0,1,22), (3,'scope',1,2,33), (4,'scope',3,2,22),
+          (5,'other',5,0,44);
+        INSERT INTO campaign_scratch_killmails (
+          campaign_id,killmail_id,killmail_time,day,adj_value,victim_character_id,victim_corporation_id,victim_alliance_id
+        ) VALUES
+          ('scope',1,'2026-01-01','2026-01-01',100,11,22,33),
+          ('scope',2,'2026-01-01','2026-01-01',100,41,22,NULL),
+          ('scope',3,'2026-01-02','2026-01-02',50,NULL,NULL,33),
+          ('scope',4,'2026-01-03','2026-01-03',0,NULL,NULL,NULL),
+          ('other',1,'2026-01-04','2026-01-04',7,99,99,99);
+        UPDATE campaign_scratch_killmails SET solar_system_id = 30000142;
+        INSERT INTO killmail_attackers (
+          killmail_id,attacker_index,killmail_time,character_id,corporation_id,alliance_id
+        ) VALUES
+          (1,0,'2026-01-01',11,22,33), (1,1,'2026-01-01',11,22,33), (1,2,'2026-01-01',NULL,NULL,22),
+          (2,0,'2026-01-01',44,55,NULL), (4,0,'2026-01-03',55,22,33), (4,1,'2026-01-03',NULL,NULL,NULL);
+    `)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := attributeSides(ctx, tx, "scope"); err != nil {
+		t.Fatal(err)
+	}
+	var masks, victimSides []int32
+	err = tx.QueryRow(ctx, `
+        SELECT array_agg(attacker_mask ORDER BY campaign_id,killmail_id),
+               array_agg(coalesce(victim_side,-1)::int ORDER BY campaign_id,killmail_id)
+        FROM campaign_scratch_killmails`).Scan(&masks, &victimSides)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Equal(masks, []int32{0, 15, 0, 0, 3}) || !slices.Equal(victimSides, []int32{-1, 2, 0, 1, -1}) {
+		t.Fatalf("masks %v, victim sides %v", masks, victimSides)
+	}
+
+	for _, test := range []struct {
+		id   string
+		want campaignStatsTotals
+	}{
+		{"scope", campaignStatsTotals{KillCount: 4, IskDestroyed: 250, CharactersInvolved: 4, CorporationsInvolved: 2, AlliancesInvolved: 2}},
+		{"empty", campaignStatsTotals{}},
+	} {
+		raw, last, err := buildStats(ctx, tx, test.id, false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var stats campaignStatsBlob
+		if err := json.Unmarshal(raw, &stats); err != nil {
+			t.Fatal(err)
+		}
+		if stats.Totals != test.want {
+			t.Errorf("%s totals %+v, want %+v", test.id, stats.Totals, test.want)
+		}
+		if test.id == "empty" && last != nil || test.id == "scope" && (last == nil || !last.Equal(time.Date(2026, 1, 3, 0, 0, 0, 0, time.UTC))) {
+			t.Errorf("%s last activity %v", test.id, last)
+		}
 	}
 }

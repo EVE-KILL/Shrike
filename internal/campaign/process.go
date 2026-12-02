@@ -96,8 +96,10 @@ func Process(ctx context.Context, pool *pgxpool.Pool, campaignID string) (*Resul
 	if err != nil {
 		return nil, err
 	}
-	if err := attributeSides(ctx, tx, c.ID); err != nil {
-		return nil, err
+	if len(entities) > 0 {
+		if err := attributeSides(ctx, tx, c.ID); err != nil {
+			return nil, err
+		}
 	}
 	if PopulatedSideCount(entities) >= 2 {
 		count, err = restrictToContestedKills(ctx, tx, c.ID)

@@ -143,51 +143,34 @@ func buildStats(
 
 	var last sql.NullTime
 	if err := tx.QueryRow(ctx, `
-        SELECT
-            count(*)::bigint,
-            coalesce(sum(adj_value), 0),
-            max(killmail_time),
-            (
-                SELECT count(DISTINCT character_id)
-                FROM (
-                    SELECT attacker.character_id
-                    FROM campaign_scratch_killmails scratch
-                    JOIN killmail_attackers attacker USING (killmail_id)
-                    WHERE scratch.campaign_id = $1 AND attacker.character_id IS NOT NULL
-                    UNION
-                    SELECT victim_character_id
-                    FROM campaign_scratch_killmails
-                    WHERE campaign_id = $1 AND victim_character_id IS NOT NULL
-                ) characters
-            ),
-            (
-                SELECT count(DISTINCT corporation_id)
-                FROM (
-                    SELECT attacker.corporation_id
-                    FROM campaign_scratch_killmails scratch
-                    JOIN killmail_attackers attacker USING (killmail_id)
-                    WHERE scratch.campaign_id = $1 AND attacker.corporation_id IS NOT NULL
-                    UNION
-                    SELECT victim_corporation_id
-                    FROM campaign_scratch_killmails
-                    WHERE campaign_id = $1 AND victim_corporation_id IS NOT NULL
-                ) corporations
-            ),
-            (
-                SELECT count(DISTINCT alliance_id)
-                FROM (
-                    SELECT attacker.alliance_id
-                    FROM campaign_scratch_killmails scratch
-                    JOIN killmail_attackers attacker USING (killmail_id)
-                    WHERE scratch.campaign_id = $1 AND attacker.alliance_id IS NOT NULL
-                    UNION
-                    SELECT victim_alliance_id
-                    FROM campaign_scratch_killmails
-                    WHERE campaign_id = $1 AND victim_alliance_id IS NOT NULL
-                ) alliances
-            )
-        FROM campaign_scratch_killmails
-        WHERE campaign_id = $1`,
+        WITH footprint AS (
+            SELECT count(DISTINCT character_id) AS characters,
+                   count(DISTINCT corporation_id) AS corporations,
+                   count(DISTINCT alliance_id) AS alliances
+            FROM (
+                SELECT attacker.character_id, attacker.corporation_id, attacker.alliance_id
+                FROM campaign_scratch_killmails scratch
+                CROSS JOIN LATERAL (
+                    SELECT character_id, corporation_id, alliance_id
+                    FROM killmail_attackers
+                    WHERE killmail_id = scratch.killmail_id
+                    OFFSET 0
+                ) attacker
+                WHERE scratch.campaign_id = $1
+                UNION ALL
+                SELECT victim_character_id, victim_corporation_id, victim_alliance_id
+                FROM campaign_scratch_killmails
+                WHERE campaign_id = $1
+            ) participants
+        ), totals AS (
+            SELECT count(*) AS kills, coalesce(sum(adj_value), 0) AS value,
+                   max(killmail_time) AS last_activity
+            FROM campaign_scratch_killmails
+            WHERE campaign_id = $1
+        )
+        SELECT totals.kills, totals.value, totals.last_activity,
+               footprint.characters, footprint.corporations, footprint.alliances
+        FROM totals CROSS JOIN footprint`,
 		campaignID,
 	).Scan(
 		&blob.Totals.KillCount,
@@ -200,9 +183,6 @@ func buildStats(
 		return nil, nil, fmt.Errorf("campaign totals: %w", err)
 	}
 
-	if err := loadTopKillers(ctx, tx, campaignID, &blob); err != nil {
-		return nil, nil, err
-	}
 	if err := loadTopVictims(ctx, tx, campaignID, &blob); err != nil {
 		return nil, nil, err
 	}
@@ -213,6 +193,8 @@ func buildStats(
 		if err := loadAreaBreakdowns(ctx, tx, campaignID, &blob); err != nil {
 			return nil, nil, err
 		}
+	} else if err := loadTopKillers(ctx, tx, campaignID, &blob); err != nil {
+		return nil, nil, err
 	}
 	if err := loadTopSystems(ctx, tx, campaignID, &blob); err != nil {
 		return nil, nil, err
@@ -234,6 +216,10 @@ func buildStats(
 	return encoded, &last.Time, nil
 }
 
+// A kill has one adjusted value. Deduplicating on its ID and the pilot's
+// recorded affiliations preserves distinct credits, even for an attacker
+// matching several entities on the same side. Keep the attacker lookup inside
+// each campaign kill: an unrestricted join can scan every historical attacker.
 func loadTopKillers(ctx context.Context, tx pgx.Tx, campaignID string, blob *campaignStatsBlob) error {
 	rows, err := tx.Query(ctx, `
         SELECT ranked.side_index, ranked.character_id, character.name,
@@ -254,14 +240,19 @@ func loadTopKillers(ctx context.Context, tx pgx.Tx, campaignID string, blob *cam
                        mode() WITHIN GROUP (ORDER BY matched.corporation_id) AS corporation_id,
                        mode() WITHIN GROUP (ORDER BY matched.alliance_id) AS alliance_id
                 FROM (
-                    SELECT DISTINCT entity.side_index,
-                           attacker.character_id,
-                           attacker.corporation_id,
-                           attacker.alliance_id,
-                           scratch.killmail_id,
-                           scratch.adj_value
+                    SELECT DISTINCT ON (
+                        entity.side_index, attacker.character_id, attacker.corporation_id,
+                        attacker.alliance_id, scratch.killmail_id
+                    ) entity.side_index, attacker.character_id,
+                      attacker.corporation_id, attacker.alliance_id,
+                      scratch.killmail_id, scratch.adj_value
                     FROM campaign_scratch_killmails scratch
-                    JOIN killmail_attackers attacker USING (killmail_id)
+                    CROSS JOIN LATERAL (
+                        SELECT character_id, corporation_id, alliance_id
+                        FROM killmail_attackers
+                        WHERE killmail_id = scratch.killmail_id AND character_id IS NOT NULL
+                        OFFSET 0
+                    ) attacker
                     JOIN campaign_side_entities entity
                       ON entity.campaign_id = $1
                      AND (
@@ -270,7 +261,6 @@ func loadTopKillers(ctx context.Context, tx pgx.Tx, campaignID string, blob *cam
                          OR (entity.entity_type = $4 AND entity.entity_id = attacker.alliance_id)
                      )
                     WHERE scratch.campaign_id = $1
-                      AND attacker.character_id IS NOT NULL
                       AND scratch.victim_side IS DISTINCT FROM entity.side_index
                 ) matched
                 GROUP BY matched.side_index, matched.character_id
@@ -457,15 +447,19 @@ func loadAreaBreakdowns(ctx context.Context, tx pgx.Tx, campaignID string, blob 
                    mode() WITHIN GROUP (ORDER BY matched.corporation_id) AS corporation_id,
                    mode() WITHIN GROUP (ORDER BY matched.alliance_id) AS alliance_id
             FROM (
-                SELECT DISTINCT attacker.character_id,
-                       attacker.corporation_id,
-                       attacker.alliance_id,
-                       scratch.killmail_id,
-                       scratch.adj_value
+                SELECT DISTINCT ON (
+                    attacker.character_id, attacker.corporation_id,
+                    attacker.alliance_id, scratch.killmail_id
+                ) attacker.character_id, attacker.corporation_id, attacker.alliance_id,
+                  scratch.killmail_id, scratch.adj_value
                 FROM campaign_scratch_killmails scratch
-                JOIN killmail_attackers attacker USING (killmail_id)
+                CROSS JOIN LATERAL (
+                    SELECT character_id, corporation_id, alliance_id
+                    FROM killmail_attackers
+                    WHERE killmail_id = scratch.killmail_id AND character_id IS NOT NULL
+                    OFFSET 0
+                ) attacker
                 WHERE scratch.campaign_id = $1
-                  AND attacker.character_id IS NOT NULL
             ) matched
             GROUP BY matched.character_id
             ORDER BY count(*) DESC, sum(matched.adj_value) DESC
