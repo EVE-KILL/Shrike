@@ -1,6 +1,7 @@
 package api
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -9,11 +10,15 @@ import (
 	"net/url"
 	"reflect"
 	"strconv"
+	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/eve-kill/shrike/internal/battle"
 	"github.com/eve-kill/shrike/internal/testfixtures"
+	"github.com/jackc/pgx/v5"
+	"golang.org/x/sync/errgroup"
 )
 
 func TestPreparedBattleReportKeepsCanonicalIDAndRefreshesAtomically(t *testing.T) {
@@ -185,6 +190,25 @@ func TestPreparedBattleReportKeepsCanonicalIDAndRefreshesAtomically(t *testing.T
 	}
 }
 
+type detectedBattleCountingDB struct {
+	Database
+	attackers, kills, nameLookups, lossLabels atomic.Int32
+}
+
+func (db *detectedBattleCountingDB) Query(ctx context.Context, sql string, args ...any) (pgx.Rows, error) {
+	switch {
+	case strings.Contains(sql, "SELECT attacker.killmail_id, COALESCE(attacker.character_id, 0)"):
+		db.attackers.Add(1)
+	case strings.Contains(sql, "SELECT killmail_id, killmail_time, solar_system_id, COALESCE(region_id, 0)"):
+		db.kills.Add(1)
+	case strings.Contains(sql, "SELECT solar_system_id AS id, system_name AS name, security"):
+		db.nameLookups.Add(1)
+	case strings.Contains(sql, "SELECT ship.type_id, COALESCE(ship.name, '')"):
+		db.lossLabels.Add(1)
+	}
+	return db.Database.Query(ctx, sql, args...)
+}
+
 func TestKillmailBattleSharesLookupAcrossTabsAndResolvesSavedReport(t *testing.T) {
 	ctx, pool := localAPITestPool(t, "shrike_killmail_battle_")
 	if err := testfixtures.SeedBattleGenerator(ctx, pool); err != nil {
@@ -199,11 +223,20 @@ func TestKillmailBattleSharesLookupAcrossTabsAndResolvesSavedReport(t *testing.T
 	}
 
 	shared := newFakeResponseCacheBackend()
-	opts := Options{DB: pool, responseCache: newResponseCache(shared, 1<<20)}
+	db := &detectedBattleCountingDB{Database: pool}
+	opts := Options{DB: db, responseCache: newResponseCache(shared, 1<<20)}
 	defer opts.responseCache.Close()
 	req := &legacyRequest{Params: map[string]string{"id": fmt.Sprint(killID)}}
-	if _, err := killmailBattleHandler(opts)(ctx, req); err != nil {
-		t.Fatalf("load killmail battle summary: %v", err)
+	if _, err := battleReplayHandler(opts, true)(ctx, req); err != nil {
+		t.Fatalf("cold replay tab: %v", err)
+	}
+	if db.attackers.Load() != 1 || db.kills.Load() != 1 || db.nameLookups.Load() != 0 || db.lossLabels.Load() != 0 {
+		t.Fatal("cold replay tab loaded summary names or loss labels, or repeated detection")
+	}
+	reader := newCachedHomepageReader(db, nil, opts.responseCache, opts.Commit)
+	report, err := reader.KillmailBattleSummary(ctx, killID)
+	if err != nil || len(report.Events) != 2 || db.attackers.Load() != 1 || db.kills.Load() != 2 || db.nameLookups.Load() != 1 {
+		t.Fatalf("summary after cold replay did not reuse the detected participants: %v", err)
 	}
 	// With only the shared cache available, another replica can resolve the
 	// same killmail for a tab without rerunning detection.
@@ -213,8 +246,16 @@ func TestKillmailBattleSharesLookupAcrossTabsAndResolvesSavedReport(t *testing.T
 	if err != nil || window == nil {
 		t.Fatalf("load killmail battle from the shared cache: %v", err)
 	}
-	if len(window.Kills) != 2 || len(window.Attackers) != 2 || len(window.Attackers[killID]) != 3 {
-		t.Fatalf("killmail battle included attackers outside the refined fight: %+v", window.Attackers)
+	span, err := reader.killmailBattleRange(ctx, killID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	source, _, err := loadDetectedBattleWindow(ctx, pool, span, false)
+	if err != nil || len(source.Kills) != 2 || len(source.Attackers[killID]) != 3 || !reflect.DeepEqual(window.Assignment, source.Assignment) {
+		t.Fatalf("cached tab has different sides from the refined input: %v", err)
+	}
+	if window.Kills != nil || window.Attackers != nil {
+		t.Fatal("raw participants were returned to a tab on a cache hit")
 	}
 	// Another kill inside the fight needs its own seed lookup, but should
 	// reuse the same participant data without changing the first result.
@@ -223,7 +264,7 @@ func TestKillmailBattleSharesLookupAcrossTabsAndResolvesSavedReport(t *testing.T
 	shared.mu.Unlock()
 	const secondKill int64 = 2000000002
 	second, redirectID, err := readKillmailBattle(ctx, opts, secondKill)
-	if err != nil || redirectID != 0 || second == nil || second.KillmailID != secondKill || window.KillmailID != killID || !reflect.DeepEqual(second.Attackers, window.Attackers) {
+	if err != nil || redirectID != 0 || second == nil || second.KillmailID != secondKill || window.KillmailID != killID || !reflect.DeepEqual(second.Assignment, window.Assignment) {
 		t.Fatalf("shared fight lost seed identity or participants: %v", err)
 	}
 	shared.mu.Lock()
@@ -232,7 +273,23 @@ func TestKillmailBattleSharesLookupAcrossTabsAndResolvesSavedReport(t *testing.T
 	if added != 1 {
 		t.Fatalf("second seed added %d cache entries, want only a seed lookup", added)
 	}
-	reader := newCachedHomepageReader(pool, nil, opts.responseCache, opts.Commit)
+	raw, err := killmailBattleHandler(other)(ctx, &legacyRequest{Params: map[string]string{"id": fmt.Sprint(secondKill)}})
+	if err != nil {
+		t.Fatalf("other replica could not render the second seed from the shared detail: %v", err)
+	}
+	expected, err := buildBattleDetail(ctx, Options{DB: pool}, source, nil, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	expected["killmail_id"] = secondKill
+	want, err := json.Marshal(normalizeJSON(expected))
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := json.Marshal(raw.Body)
+	if err != nil || !bytes.Equal(want, got) {
+		t.Fatalf("second seed differs from the original public detail: %s vs %s (%v)", got, want, err)
+	}
 	losses, err := reader.BattleLosses(ctx, 1, killID)
 	if err != nil || len(losses) != 2 || losses[0].ID != killID || losses[0].GroupName != "Frigate" {
 		t.Fatalf("killmail battle losses = %+v, err = %v", losses, err)
@@ -247,7 +304,7 @@ func TestKillmailBattleSharesLookupAcrossTabsAndResolvesSavedReport(t *testing.T
 	}
 
 	// The range and the shared participants can be evicted separately.
-	other.responseCache.DeleteMatching(ctx, "shrike:homepage:v1:"+reader.commit+":killmail-battle-window:*")
+	other.responseCache.DeleteMatching(ctx, "shrike:homepage:v1:"+reader.commit+":killmail-battle-core:*")
 	dbLess := Options{responseCache: newResponseCache(shared, 0), Commit: opts.Commit}
 	defer dbLess.responseCache.Close()
 	if _, _, err := readKillmailBattle(ctx, dbLess, killID); err == nil {
@@ -262,9 +319,9 @@ func TestKillmailBattleSharesLookupAcrossTabsAndResolvesSavedReport(t *testing.T
 		t.Fatal(err)
 	}
 	invalidateConflictBattleCache(ctx, opts)
-	got, err := resolveConflictBattleWindow(ctx, opts, req, true, loadSavedConflictBattleWindow)
-	if err != nil || got == nil || got.BattleID != int32(id) {
-		t.Fatalf("killmail battle after its cache expires = %+v, %v; want battle %d", got, err, id)
+	saved, err := resolveConflictBattleWindow(ctx, opts, req, true, loadSavedConflictBattleWindow)
+	if err != nil || saved == nil || saved.BattleID != int32(id) {
+		t.Fatalf("killmail battle after its cache expires = %+v, %v; want battle %d", saved, err, id)
 	}
 }
 
@@ -354,7 +411,8 @@ func TestDetectedBattleSummaryMatchesExistingDetailAndInclusiveLosses(t *testing
 	}
 	cache := newResponseCache(newFakeResponseCacheBackend(), 1<<20)
 	defer cache.Close()
-	reader := newCachedHomepageReader(pool, nil, cache, "summary-test")
+	db := &detectedBattleCountingDB{Database: pool}
+	reader := newCachedHomepageReader(db, nil, cache, "summary-test")
 	// Fix the range independently of the late arrival, like a cached seed.
 	for _, id := range []int64{seed, secondSeed} {
 		key := fmt.Sprintf("killmail-battle-range:%d", id)
@@ -365,6 +423,12 @@ func TestDetectedBattleSummaryMatchesExistingDetailAndInclusiveLosses(t *testing
 	report, err := reader.KillmailBattleSummary(ctx, seed)
 	if err != nil {
 		t.Fatal(err)
+	}
+	if db.attackers.Load() != 1 || db.kills.Load() != 1 || db.lossLabels.Load() != 1 {
+		t.Fatal("cold summary did not share its inclusive kill scan with the loss explorer")
+	}
+	if _, err := battleReplayHandler(Options{DB: db, responseCache: cache, Commit: reader.commit}, true)(ctx, &legacyRequest{Params: map[string]string{"id": fmt.Sprint(secondSeed)}}); err != nil || db.attackers.Load() != 1 || db.kills.Load() != 1 || db.nameLookups.Load() != 1 {
+		t.Fatalf("replay on second seed after cold summary repeated detection or name lookups: %v", err)
 	}
 	window, _, err := loadDetectedBattleWindow(ctx, pool, span, false)
 	if err != nil {
@@ -384,6 +448,32 @@ func TestDetectedBattleSummaryMatchesExistingDetailAndInclusiveLosses(t *testing
 	if err != nil || len(losses) != 3 || len(window.Kills) != 2 || !reflect.DeepEqual(report.Events, losses) {
 		t.Fatalf("losses across the detection boundary: %+v vs %+v, %v", report.Events, losses, err)
 	}
+	loss := report.Events[0]
+	at, err := time.Parse(time.RFC3339Nano, loss.Time)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for side := range 2 {
+		req := &legacyRequest{Params: map[string]string{"id": fmt.Sprint(secondSeed)}, Query: url.Values{
+			"side": {strconv.Itoa(side)}, "from": {fmt.Sprint(at.UnixMilli())}, "to": {fmt.Sprint(at.UnixMilli() + 1)},
+			"group": {fmt.Sprint(loss.GroupID)}, "minIsk": {fmt.Sprint(loss.Value)},
+		}}
+		filtered, err := battleKilllistHandler(Options{DB: db, responseCache: cache, Commit: reader.commit}, true)(ctx, req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		list, err := decodeKilllistPayload(filtered)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if side == window.Assignment.CorpTeam[int32(loss.CorpID)] {
+			if len(list.Kills) != 1 || list.Kills[0].KillmailID != loss.ID {
+				t.Fatalf("side %d lost the selected loss: %v", side, list.Kills)
+			}
+		} else if len(list.Kills) != 0 {
+			t.Fatalf("side %d included an opposing loss: %v", side, list.Kills)
+		}
+	}
 	// A second seed with no database can reuse the projection; the page
 	// path must not have stored the large attacker list in the window cache.
 	other := newCachedHomepageReader(nil, nil, cache, "summary-test")
@@ -391,8 +481,50 @@ func TestDetectedBattleSummaryMatchesExistingDetailAndInclusiveLosses(t *testing
 	if err != nil || !reflect.DeepEqual(report, hit) {
 		t.Fatalf("second seed did not reuse the summary: %v", err)
 	}
-	if _, _, ok := cache.LoadState(ctx, reader.cacheKey("killmail-battle-window:"+span.cacheSuffix())); ok {
-		t.Fatal("summary serialized the participant window")
+	entry, ok := cache.Load(ctx, reader.cacheKey("killmail-battle-core:"+span.cacheSuffix()))
+	if !ok || bytes.Contains(entry.Body, []byte(`"KillmailID"`)) || bytes.Contains(entry.Body, []byte(`"CharacterID"`)) {
+		t.Fatal("detected core missing or includes unaggregated kills/attackers")
+	}
+	t.Run("concurrent summary and tab", func(t *testing.T) {
+		db := &detectedBattleCountingDB{Database: pool}
+		cache := newResponseCache(newFakeResponseCacheBackend(), 1<<20)
+		t.Cleanup(cache.Close)
+		reader := newCachedHomepageReader(db, nil, cache, "concurrent-test")
+		opts := Options{DB: db, responseCache: cache, Commit: reader.commit}
+		var group errgroup.Group
+		for i := range 12 {
+			group.Go(func() error {
+				req := &legacyRequest{Params: map[string]string{"id": fmt.Sprint(seed)}}
+				switch i % 3 {
+				case 0:
+					_, err := reader.KillmailBattleSummary(ctx, seed)
+					return err
+				case 1:
+					_, err := killmailBattleHandler(opts)(ctx, req)
+					return err
+				default:
+					_, _, err := readKillmailBattle(ctx, opts, seed)
+					return err
+				}
+			})
+		}
+		if err := group.Wait(); err != nil {
+			t.Fatal(err)
+		}
+		if db.attackers.Load() != 1 || db.nameLookups.Load() != 1 || db.lossLabels.Load() != 1 {
+			t.Fatalf("concurrent readers did not coalesce: %d attacker, %d name, %d label queries", db.attackers.Load(), db.nameLookups.Load(), db.lossLabels.Load())
+		}
+	})
+
+	// A refreshed core must not pick up a still-cached detail or loss list
+	// produced from the prior totals, even if the bounds have not changed.
+	if _, err := pool.Exec(ctx, "UPDATE killmails SET total_value = 420000001 WHERE killmail_id = $1", seed); err != nil {
+		t.Fatal(err)
+	}
+	cache.DeleteMatching(ctx, reader.cacheKey("killmail-battle-core:*"))
+	refreshed, err := reader.KillmailBattleSummary(ctx, seed)
+	if err != nil || len(refreshed.Events) != 3 || refreshed.Events[0].Value != 420000001 || bytes.Equal(refreshed.Detail, report.Detail) {
+		t.Fatalf("refreshed core returned stale detail or losses: %v", err)
 	}
 	id, err := battle.Store(ctx, pool, &battle.Detected{SolarSystemID: span.SystemID, RegionID: span.RegionID, Start: span.Start, End: span.End}, nil)
 	if err != nil {

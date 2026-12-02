@@ -3,6 +3,7 @@ package api
 import (
 	"cmp"
 	"context"
+	"encoding/json"
 	"fmt"
 	"math"
 	"net/http"
@@ -34,6 +35,8 @@ type conflictBattleWindow struct {
 	TeamIndices []int
 	Kills       []battle.Killmail
 	Attackers   map[int64][]battle.Attacker
+
+	detectedGeneration int64
 }
 
 type conflictBattleNames struct {
@@ -582,23 +585,33 @@ func killmailBattleHandler(opts Options) legacyHandler {
 		if err != nil || killmailID <= 0 {
 			return legacyPayload{}, apiError(http.StatusBadRequest, "Invalid ID")
 		}
-		window, redirectID, err := readKillmailBattle(
-			ctx, opts, killmailID,
-		)
+		reader := newCachedHomepageReader(opts.DB, nil, opts.responseCache, opts.Commit)
+		span, err := reader.killmailBattleRange(ctx, killmailID)
 		if err != nil {
 			return legacyPayload{}, err
 		}
-		if redirectID != 0 {
+		if span.BattleID != 0 {
 			return jsonPayload(map[string]any{
-				"redirect":  fmt.Sprintf("/api/battle/%d", redirectID),
-				"battle_id": redirectID,
+				"redirect":  fmt.Sprintf("/api/battle/%d", span.BattleID),
+				"battle_id": span.BattleID,
 			}), nil
 		}
-		result, err := buildBattleDetail(ctx, opts, *window, nil, false)
+		core, err := reader.detectedBattleCore(ctx, span, false)
 		if err != nil {
 			return legacyPayload{}, err
 		}
-		return jsonPayload(result), nil
+		raw, err := reader.detectedBattleDetail(ctx, span, core)
+		if err != nil {
+			return legacyPayload{}, err
+		}
+		// Different seed IDs share the rendered detail. Keep numbers and nested
+		// arrays verbatim when adding the request-specific field.
+		var detail map[string]json.RawMessage
+		if err := json.Unmarshal(raw, &detail); err != nil {
+			return legacyPayload{}, err
+		}
+		detail["killmail_id"] = json.RawMessage(strconv.FormatInt(killmailID, 10))
+		return jsonPayload(detail), nil
 	}
 }
 
@@ -619,14 +632,11 @@ func readKillmailBattle(ctx context.Context, opts Options, killmailID int64) (*c
 	if err != nil || span.BattleID != 0 {
 		return nil, span.BattleID, err
 	}
-	key := "killmail-battle-window:" + span.cacheSuffix()
-	window, err := cachedHomepage(ctx, reader, key, 30*time.Second, func(ctx context.Context) (conflictBattleWindow, error) {
-		window, _, err := loadDetectedBattleWindow(ctx, opts.DB, span, false)
-		return window, err
-	})
+	core, err := reader.detectedBattleCore(ctx, span, false)
 	if err != nil {
 		return nil, 0, err
 	}
+	window := core.window(span)
 	window.KillmailID = killmailID
 	return &window, 0, nil
 }
@@ -719,17 +729,37 @@ func findKillmailBattleRange(ctx context.Context, db Database, killmailID int64)
 	return span, nil
 }
 
-func loadDetectedBattleWindow(ctx context.Context, db Database, span killmailBattleRange, withLosses bool) (conflictBattleWindow, []battle.ReportLoss, error) {
-	window := conflictBattleWindow{SystemIDs: []int32{span.SystemID}, SystemID: span.SystemID, RegionID: span.RegionID, Start: span.Start, End: span.End, TeamIndices: []int{0, 1}}
-	var losses []battle.ReportLoss
+func (core detectedBattleCore) window(span killmailBattleRange) conflictBattleWindow {
+	return conflictBattleWindow{
+		SystemIDs: []int32{span.SystemID}, SystemID: span.SystemID, RegionID: span.RegionID,
+		Start: span.Start, End: span.End, TeamIndices: []int{0, 1},
+		Assignment: core.Assignment, detectedGeneration: core.Generation,
+	}
+}
+
+func loadDetectedBattleWindow(ctx context.Context, db Database, span killmailBattleRange, includeLossWindow bool) (conflictBattleWindow, []battle.Killmail, error) {
+	window := detectedBattleCore{}.window(span)
+	var inclusive []battle.Killmail
 	g, loadCtx := errgroup.WithContext(ctx)
-	g.Go(func() (err error) {
-		if withLosses {
-			window.Kills, losses, err = loadDetectedBattleKillsAndLosses(loadCtx, db, span)
-			return
+	g.Go(func() error {
+		start, end := span.FirstKill, span.LastKill
+		if includeLossWindow {
+			start, end = span.Start, span.End
 		}
-		window.Kills, err = loadConflictBattleKillmails(loadCtx, db, window.SystemIDs, span.FirstKill, span.LastKill, false)
-		return
+		kills, err := loadConflictBattleKillmails(loadCtx, db, window.SystemIDs, start, end, false)
+		if err != nil {
+			return err
+		}
+		if includeLossWindow {
+			// A loss on the end boundary belongs in the explorer but not in
+			// team detection. Reuse this scan for both on a cold summary.
+			inclusive = kills
+			first := sort.Search(len(kills), func(i int) bool { return !kills[i].KillmailTime.Before(span.FirstKill) })
+			last := sort.Search(len(kills), func(i int) bool { return kills[i].KillmailTime.After(span.LastKill) })
+			kills = kills[first:last]
+		}
+		window.Kills = kills
+		return nil
 	})
 	g.Go(func() (err error) {
 		window.Attackers, err = loadConflictBattleAttackers(loadCtx, db, window.SystemIDs, span.FirstKill, span.LastKill)
@@ -742,7 +772,7 @@ func loadDetectedBattleWindow(ctx context.Context, db Database, span killmailBat
 	if len(window.Assignment.CorpTeam) == 0 {
 		return conflictBattleWindow{}, nil, apiError(http.StatusNotFound, "Could not detect battle sides from this killmail")
 	}
-	return window, losses, nil
+	return window, inclusive, nil
 }
 
 func loadSavedConflictBattleWindow(
@@ -972,18 +1002,37 @@ func buildBattleDetail(
 	if err := loaders.Wait(); err != nil {
 		return nil, err
 	}
-	participants := battleParticipantCounts(kills, attackers)
-	teams := battle.ComputeTeamStats(kills, attackers, window.Assignment)
+	window.Kills, window.Attackers = kills, attackers
+	return formatBattleDetail(ctx, opts.DB, window, summarizeBattleDetail(window), stored)
+}
+
+type battleDetailStats struct {
+	Teams                               [2]battle.Team
+	Characters, Corporations, Alliances int64
+	Damage                              int64
+	KillCount                           int
+	Destroyed                           float64
+}
+
+func summarizeBattleDetail(window conflictBattleWindow) battleDetailStats {
+	participants := battleParticipantCounts(window.Kills, window.Attackers)
+	teams := battle.ComputeTeamStats(window.Kills, window.Attackers, window.Assignment)
 	ensureBattleAssignmentEntries(&teams, window.Assignment)
 	restrictBattleTeamEntries(&teams, window.Assignment)
+	count, destroyed := battleSidedTotals(window.Kills, window.Attackers, window.Assignment)
+	return battleDetailStats{
+		Teams: teams, KillCount: count, Destroyed: destroyed,
+		Characters: conflictInt(participants, "characters"), Corporations: conflictInt(participants, "corporations"),
+		Alliances: conflictInt(participants, "alliances"), Damage: conflictInt(participants, "total_damage"),
+	}
+}
 
-	names, err := loadBattleNames(
-		ctx, opts.DB, window, teams, kills, attackers,
-	)
+func formatBattleDetail(ctx context.Context, db Database, window conflictBattleWindow, stats battleDetailStats, stored map[string]any) (map[string]any, error) {
+	names, err := loadBattleNames(ctx, db, window, stats.Teams, window.Kills, window.Attackers)
 	if err != nil {
 		return nil, err
 	}
-	formattedTeams := formatBattleTeams(teams, names)
+	formattedTeams := formatBattleTeams(stats.Teams, names)
 	teamEntities := make([]map[string]any, 0, len(formattedTeams))
 	for _, team := range formattedTeams {
 		corps, alliances := battleTeamEntities(team)
@@ -991,9 +1040,6 @@ func buildBattleDetail(
 			"corps": corps, "alliances": alliances,
 		})
 	}
-	headlineCount, headlineISK := battleSidedTotals(
-		kills, attackers, window.Assignment,
-	)
 	system := names.Systems[window.SystemID]
 	result := map[string]any{
 		"battle_id": nil, "solar_system_id": window.SystemID,
@@ -1003,19 +1049,19 @@ func buildBattleDetail(
 		"region_name":           conflictNullableString(names.Region, "name"),
 		"start_time":            window.Start, "end_time": window.End,
 		"duration_minutes": int(window.End.Sub(window.Start).Minutes()),
-		"kill_count":       headlineCount, "total_isk_destroyed": headlineISK,
+		"kill_count":       stats.KillCount, "total_isk_destroyed": stats.Destroyed,
 		"is_multi_party":        window.Assignment.MultiParty,
 		"is_custom":             window.IsCustom,
-		"characters_involved":   conflictInt(participants, "characters"),
-		"corporations_involved": conflictInt(participants, "corporations"),
-		"alliances_involved":    conflictInt(participants, "alliances"),
-		"total_damage":          conflictInt(participants, "total_damage"),
+		"characters_involved":   stats.Characters,
+		"corporations_involved": stats.Corporations,
+		"alliances_involved":    stats.Alliances,
+		"total_damage":          stats.Damage,
 		"teams":                 formattedTeams, "team_entities": teamEntities,
 	}
 	if window.BattleID != 0 {
 		result["battle_id"] = window.BattleID
 		result["unsided"] = formatBattleUnsided(
-			kills, attackers, window.Assignment, names,
+			window.Kills, window.Attackers, window.Assignment, names,
 		)
 		if stored != nil {
 			result["duration_minutes"] = conflictInt(

@@ -327,38 +327,33 @@ func loadBattleLandmarks(ctx context.Context, db Database, systems []int32) ([]m
 }
 
 func readBattleLosses(ctx context.Context, opts Options, window *conflictBattleWindow) ([]battle.ReportLoss, error) {
-	load := func(ctx context.Context) ([]battle.ReportLoss, error) {
-		rows, err := loadBattleLossRows(ctx, opts, window, false)
-		if err != nil {
-			return nil, err
-		}
-		losses := make([]battle.ReportLoss, 0, len(rows))
-		for _, row := range rows {
-			at, ok := row["killmail_time"].(time.Time)
-			if !ok {
-				continue
-			}
-			losses = append(losses, battle.ReportLoss{
-				ID:         conflictInt(row, "killmail_id"),
-				Time:       at.Format(time.RFC3339Nano),
-				CorpID:     conflictInt(row, "victim_corporation_id"),
-				AllianceID: conflictInt(row, "victim_alliance_id"),
-				ShipID:     conflictInt(row, "ship_type_id"),
-				ShipName:   conflictString(row, "ship_name"),
-				GroupID:    conflictInt(row, "ship_group_id"),
-				GroupName:  conflictString(row, "ship_group_name"),
-				Value:      conflictFloat(row, "total_value"),
-			})
-		}
-		return losses, nil
+	if window.BattleID == 0 {
+		reader := newCachedHomepageReader(opts.DB, nil, opts.responseCache, opts.Commit)
+		return reader.detectedBattleLosses(ctx, *window, nil)
 	}
-	if window.BattleID != 0 {
-		return load(ctx)
+	rows, err := loadBattleLossRows(ctx, opts, window, false)
+	if err != nil {
+		return nil, err
 	}
-	// Different seed killmails can produce the same loss window.
-	reader := newCachedHomepageReader(opts.DB, nil, opts.responseCache, opts.Commit)
-	key := fmt.Sprintf("battle-losses:%d:%d:%d", window.SystemID, window.Start.UnixNano(), window.End.UnixNano())
-	return cachedHomepage(ctx, reader, key, 30*time.Second, load)
+	losses := make([]battle.ReportLoss, 0, len(rows))
+	for _, row := range rows {
+		at, ok := row["killmail_time"].(time.Time)
+		if !ok {
+			continue
+		}
+		losses = append(losses, battle.ReportLoss{
+			ID:         conflictInt(row, "killmail_id"),
+			Time:       at.Format(time.RFC3339Nano),
+			CorpID:     conflictInt(row, "victim_corporation_id"),
+			AllianceID: conflictInt(row, "victim_alliance_id"),
+			ShipID:     conflictInt(row, "ship_type_id"),
+			ShipName:   conflictString(row, "ship_name"),
+			GroupID:    conflictInt(row, "ship_group_id"),
+			GroupName:  conflictString(row, "ship_group_name"),
+			Value:      conflictFloat(row, "total_value"),
+		})
+	}
+	return losses, nil
 }
 
 func loadBattleLossRows(ctx context.Context, opts Options, window *conflictBattleWindow, spatial bool) ([]map[string]any, error) {
