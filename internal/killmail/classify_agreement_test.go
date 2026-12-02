@@ -9,6 +9,7 @@ import (
 	"github.com/eve-kill/shrike/internal/eve"
 	"github.com/eve-kill/shrike/internal/killmail"
 	"github.com/eve-kill/shrike/internal/killtype"
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
@@ -44,12 +45,20 @@ func TestClassifyAgreesWithPredicates(t *testing.T) {
 		t.Fatalf("load SDE cache: %v", err)
 	}
 
+	// The corpus and every SQL predicate must see the same rows, including
+	// when a writer inserts a kill or another integration test cleans up.
+	tx, err := pool.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.RepeatableRead, AccessMode: pgx.ReadOnly})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+
 	// Ordered by id descending rather than sampled: the interesting
 	// classifications — titans, structures, abyssal deaths, hulls the SDE does
 	// not know — are rare, and a 1% sample of a small corpus misses all of
 	// them. Whatever is here, this walks it.
 	const sampleSize = 50_000
-	rows, err := pool.Query(ctx, `
+	rows, err := tx.Query(ctx, `
         SELECT killmail_id, killmail_time, solar_system_id, coalesce(region_id, 0),
 		       coalesce(total_value, 0), coalesce(is_solo, false), coalesce(is_npc, false),
 		       coalesce(attacker_count, 0), coalesce(victim_ship_type_id, 0), coalesce(victim_ship_group_id, 0),
@@ -115,7 +124,7 @@ func TestClassifyAgreesWithPredicates(t *testing.T) {
 		}
 
 		// The predicate is a constant fragment from the registry, never input.
-		rows, err := pool.Query(ctx, fmt.Sprintf(`
+		rows, err := tx.Query(ctx, fmt.Sprintf(`
             SELECT k.killmail_id FROM killmails k
             WHERE k.killmail_id = ANY($1::bigint[]) AND %s`, predicate), ids)
 		if err != nil {

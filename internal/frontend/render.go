@@ -141,7 +141,9 @@ func (s *site) render(w http.ResponseWriter, r *http.Request, page Page) error {
 		return err
 	}
 	buffer := templ.GetBuffer()
-	defer templ.ReleaseBuffer(buffer)
+	// Compression can replace the raw document. Release the selected buffer
+	// after the write, including on render errors and HEAD requests.
+	defer func() { templ.ReleaseBuffer(buffer) }()
 	// No headers or body are committed until the complete document renders.
 	renderStarted := time.Now()
 	renderCtx, renderSpan := telemetry.StartSpan(r.Context(), "ui.render", "Page templates")
@@ -153,17 +155,38 @@ func (s *site) render(w http.ResponseWriter, r *http.Request, page Page) error {
 		return err
 	}
 	cache := "private, no-store"
+	header := w.Header()
+	cacheDirectives := header.Values("Cache-Control")
+	cookies, authorization := r.Header.Values("Cookie"), r.Header.Values("Authorization")
+	noTransform := headerHasDirective(cacheDirectives, "no-transform")
+	shared := false
 	if s.options.Production && canonicalHost(r.Host) && status == http.StatusOK &&
 		page.SharedCacheTTL >= time.Second {
 		// A shared cache can answer before this handler sees the request. Its
 		// anonymous entry must therefore vary on the headers that disable
 		// caching here, including browser theme/default-tab preferences.
-		w.Header().Add("Vary", "Cookie")
-		w.Header().Add("Vary", "Authorization")
-		if r.Header.Get("Cookie") == "" && r.Header.Get("Authorization") == "" &&
-			len(w.Header().Values("Set-Cookie")) == 0 {
+		addHTMLVary(header, "Cookie")
+		addHTMLVary(header, "Authorization")
+		if !hasHeaderValue(cookies) && !hasHeaderValue(authorization) &&
+			len(header.Values("Set-Cookie")) == 0 && !headerHasDirective(cacheDirectives, "private") &&
+			!headerHasDirective(cacheDirectives, "no-store") {
 			seconds := int64(page.SharedCacheTTL / time.Second)
 			cache = fmt.Sprintf("public, max-age=0, s-maxage=%d, stale-while-revalidate=%d", seconds, seconds)
+			shared = true
+		}
+	}
+	if noTransform || (shared && headerHasDirective(r.Header.Values("Cache-Control"), "no-transform")) {
+		cache += ", no-transform"
+	}
+	if shared && len(cookies) == 0 && len(authorization) == 0 {
+		encoded, code := publicHTMLEncoders.negotiate(header, r, buffer.Bytes())
+		if encoded != nil {
+			templ.ReleaseBuffer(buffer)
+			buffer = encoded
+		} else if code != http.StatusOK {
+			status = code
+			cache = "private, no-store"
+			buffer.Reset()
 		}
 	}
 	w.Header().Set("Cache-Control", cache)
