@@ -21,9 +21,10 @@ export class KillDetailController extends RequestComponent {
   private originalFitButton:string|undefined
   private fitErrorTimer:ReturnType<typeof setTimeout>|undefined
   private matchup:AbortController|undefined
+  private matchupObserver:IntersectionObserver|undefined
   private matchupLoaded = false
   private get id() {const id = safeID(this.element.dataset.killId);if(!id) throw new Error('Invalid killmail');return id}
-  connect() {this.alive = true;this.renderContext();this.imageFallbacks();this.syncTab();if(!this.matchupLoaded) void this.loadMatchup()}
+  connect() {this.alive = true;this.renderContext();this.imageFallbacks();this.syncTab();this.watchMatchup()}
   private renderContext() {
     const nav = this.element.querySelector<HTMLElement>('[data-kill-context]'),token = new URLSearchParams(location.search).get('nav');if(!nav || !token) return
     nav.hidden = false;nav.replaceChildren();const context = readKillNavigation(token),id = this.id
@@ -70,8 +71,21 @@ export class KillDetailController extends RequestComponent {
     catch(error) {if(this.alive && this.fitting === request && !isAbortError(error)) {button.textContent = error instanceof Error ? error.message : 'Could not load fitting';this.fitErrorTimer = this.after(2200,()=>{this.fitErrorTimer = undefined;this.resetFitButton()})}}
     finally {if(this.fitting === request) this.fitting = undefined}
   }
-  private async loadMatchup() {
-    const root = this.element.querySelector<HTMLElement>('[data-kill-matchup]');if(!this.alive || !root || this.matchup) return
+  private watchMatchup() {
+    const root = this.element.querySelector<HTMLElement>('[data-kill-matchup]')
+    if(!root || this.matchupLoaded || this.matchup || this.matchupObserver) return
+    if(typeof IntersectionObserver !== 'function') {void this.loadMatchup(root);return}
+    const observer = new IntersectionObserver(entries=>{
+      if(this.matchupObserver !== observer || !entries.some(entry=>entry.isIntersecting)) return
+      observer.disconnect()
+      this.matchupObserver = undefined
+      void this.loadMatchup(root)
+    },{rootMargin:'400px 0px'})
+    this.matchupObserver = observer
+    observer.observe(root)
+  }
+  private async loadMatchup(root:HTMLElement) {
+    if(!this.alive || !root.isConnected || this.matchup) return
     const attacker = safeID(root.dataset.attacker),victim = safeID(root.dataset.victim);if(!attacker || !victim) return
     const request = new AbortController();this.matchup = request
     try {
@@ -83,7 +97,7 @@ export class KillDetailController extends RequestComponent {
     }catch{/* Optional matchup stays absent on failed or canceled reads. */}
     finally {if(this.matchup === request) this.matchup = undefined}
   }
-  hide() {this.alive = false;this.hideTip();this.stopTimer(this.fitErrorTimer);this.fitErrorTimer = undefined;this.fitting?.abort();this.fitting = undefined;this.matchup?.abort();this.matchup = undefined;this.resetFitButton();this.closeMenus(new KeyboardEvent('keydown',{key:'Escape'}));super.hide()}
-  show(event:PageTransitionEvent) {if(event.persisted) {this.alive = true;this.renderContext();this.syncTab();if(!this.matchupLoaded) void this.loadMatchup()}}
+  hide() {this.alive = false;this.matchupObserver?.disconnect();this.matchupObserver = undefined;this.hideTip();this.stopTimer(this.fitErrorTimer);this.fitErrorTimer = undefined;this.fitting?.abort();this.fitting = undefined;this.matchup?.abort();this.matchup = undefined;this.resetFitButton();this.closeMenus(new KeyboardEvent('keydown',{key:'Escape'}));super.hide()}
+  show(event:PageTransitionEvent) {if(event.persisted) {this.alive = true;this.renderContext();this.syncTab();this.watchMatchup()}}
 }
 registerController('kill-detail',KillDetailController)

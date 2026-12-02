@@ -136,7 +136,7 @@ func (r *HomepageReader) killmailDetail(ctx context.Context, id int64) (json.Raw
 		if !found {
 			return nil, errKillmailDetailMissing
 		}
-		return json.Marshal(normalizeJSON(body))
+		return json.Marshal(body)
 	})
 	if errors.Is(err, errKillmailDetailMissing) {
 		return nil, nil

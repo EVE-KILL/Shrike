@@ -365,6 +365,37 @@ type databaseQuery struct {
 	Args []any
 }
 
+// queryMapsBatch sends independent reads together on one connection. Database
+// implementations without pgx batch support execute the same reads serially.
+func queryMapsBatch(ctx context.Context, db Database, queries ...databaseQuery) ([][]map[string]any, error) {
+	result := make([][]map[string]any, len(queries))
+	batcher, ok := db.(interface {
+		SendBatch(context.Context, *pgx.Batch) pgx.BatchResults
+	})
+	if !ok {
+		for i, query := range queries {
+			rows, err := queryMaps(ctx, db, query.SQL, query.Args...)
+			if err != nil {
+				return nil, err
+			}
+			result[i] = rows
+		}
+		return result, nil
+	}
+	var batch pgx.Batch
+	for i, query := range queries {
+		batch.Queue(query.SQL, query.Args...).Query(func(rows pgx.Rows) error {
+			var err error
+			result[i], err = pgx.CollectRows(rows, pgx.RowToMap)
+			return err
+		})
+	}
+	if err := batcher.SendBatch(ctx, &batch).Close(); err != nil {
+		return nil, err
+	}
+	return result, nil
+}
+
 func queryMapsConcurrent(
 	ctx context.Context,
 	db Database,

@@ -1021,8 +1021,8 @@
     },
     {
       "path": "kill-detail.js",
-      "bytes": 12348,
-      "sha256": "9b20d75597ed3a77a8238651f702f1c2e05641e9c9f2b3188a9a00f8e8a18541"
+      "bytes": 12776,
+      "sha256": "93376b868f64168a8ab50b195172f6574e0acdd3444722b88db8ced0e9366544"
     },
     {
       "path": "kill-row.js",

@@ -328,23 +328,7 @@ func killmailSiblingsHandler(opts Options) legacyHandler {
 			return jsonPayload(map[string]any{"siblings": []any{}}), nil
 		}
 
-		rows, err := queryMaps(ctx, opts.DB, `
-			SELECT k.killmail_id,
-			       k.victim_ship_type_id AS ship_type_id,
-			       k.victim_ship_group_id AS ship_group_id,
-			       t.name AS ship_name,
-			       COALESCE(k.total_value, 0) AS total_value,
-			       k.killmail_time
-			FROM killmails k
-			LEFT JOIN inv_types t ON t.type_id = k.victim_ship_type_id
-			WHERE k.victim_character_id = $1
-			  AND k.solar_system_id = $2
-			  AND k.killmail_time >= $3::timestamptz - interval '1 hour'
-			  AND k.killmail_time <= $3::timestamptz + interval '1 hour'
-			  AND k.killmail_id <> $4
-			  AND k.victim_ship_type_id <> COALESCE($5, 0)
-			ORDER BY k.killmail_time DESC, k.killmail_id DESC
-			LIMIT 10`,
+		rows, err := queryMaps(ctx, opts.DB, killmailSiblingsSQL,
 			header["victim_character_id"],
 			header["solar_system_id"],
 			header["killmail_time"],

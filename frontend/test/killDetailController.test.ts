@@ -18,7 +18,7 @@ async function mount(prepare?:(root:HTMLElement)=>void) {const parsed = new DOMP
 function pendingRequests() {const pending:Array<{path:string;signal:AbortSignal;complete:(response:Response)=>void}> = [];fetchMock.mockImplementation((path,options)=>new Promise(resolve=>pending.push({path:String(path),signal:options!.signal!,complete:resolve})));return pending}
 function hide() {window.dispatchEvent(new PageTransitionEvent('pagehide'))}
 function show() {const event = new PageTransitionEvent('pageshow');Object.defineProperty(event,'persisted',{value:true});window.dispatchEvent(event)}
-beforeEach(()=>{registerController('kill-detail',KillDetailController).handleError = errors;errors.mockClear();history.replaceState({fixture:'retained'},'','/kill/'+id);sessionStorage.clear();codec.encode.mockReset().mockResolvedValue('v3:fixture');navigate = vi.spyOn(KillDetailController.prototype,'openFit').mockImplementation(()=>{});fetchMock = vi.fn<typeof fetch>(async path=>String(path).endsWith('/fit') ? Response.json(fit) : Response.json({enough:false}));vi.stubGlobal('fetch',fetchMock)})
+beforeEach(()=>{vi.stubGlobal('IntersectionObserver',undefined);registerController('kill-detail',KillDetailController).handleError = errors;errors.mockClear();history.replaceState({fixture:'retained'},'','/kill/'+id);sessionStorage.clear();codec.encode.mockReset().mockResolvedValue('v3:fixture');navigate = vi.spyOn(KillDetailController.prototype,'openFit').mockImplementation(()=>{});fetchMock = vi.fn<typeof fetch>(async path=>String(path).endsWith('/fit') ? Response.json(fit) : Response.json({enough:false}));vi.stubGlobal('fetch',fetchMock)})
 afterEach(async()=>{vi.useRealTimers();document.body.replaceChildren();await settle();expect(errors.mock.calls.map(call=>String(call[0]))).toEqual([]);sessionStorage.clear();vi.unstubAllGlobals();vi.restoreAllMocks()})
 
 test('SSR detail retains initial attackers, wheel, tools state and no context without token',async()=>{const root = await mount();expect(root.querySelectorAll('[data-kill-attacker-index]:not(.extra)')).toHaveLength(10);expect(q(root,'[data-kill-context]').hidden).toBe(true);expect(q(root,'[data-kill-tools]').hidden).toBe(true);expect(q(root,'[data-kill-wheel-module]').dataset.name).toBe('Launcher')})
@@ -37,4 +37,38 @@ test('hide cancels fit transport and a late compression result cannot redirect',
 test('fit failure gives source retry timing and restores the original button markup',async()=>{vi.useFakeTimers();const root = await mount(),button = q<HTMLButtonElement>(root,'[data-kill-load-fit]');fetchMock.mockResolvedValue(Response.json({error:'Fit unavailable'},{status:503}));const original = button.innerHTML;button.click();await settle();expect(button.textContent).toBe('Fit unavailable');await vi.advanceTimersByTimeAsync(2200);expect(button.innerHTML).toBe(original);expect(button.disabled).toBe(false)})
 test('matchup rates/modules preserve source structure, deduplicate icons and escape labels',async()=>{fetchMock.mockResolvedValue(Response.json({enough:true,mirror:false,sample:4,attacker_win_rate:75,attacker_wins:3,victim_wins:1,window_days:90,top_fits:[{uses:2,pct:50,modules:[{type_id:10,name:'<script>module</script>',slot_group:1},{type_id:10,name:'Duplicate',slot_group:1}]}]}));const root = await mount(root=>{const matchup = document.createElement('div');matchup.dataset.killMatchup = '';matchup.dataset.attacker = '587';matchup.dataset.victim = '32878';matchup.dataset.attackerName = '<img> attacker';matchup.dataset.victimName = 'Talwar';root.append(matchup)});expect(q(root,'.kill-matchup-rate').textContent).toContain('<img> attacker wins 75%');expect(root.querySelectorAll('.kill-matchup-fit img')).toHaveLength(1);expect(q(root,'.kill-matchup').querySelector('script')).toBeNull();expect(q(root,'.kill-matchup-bar i').getAttribute('style')).toBe('width:75%')})
 test('detached matchup ignores late data and cached page return resumes interrupted read only',async()=>{const pending = pendingRequests(),root = await mount(root=>{const node = document.createElement('div');node.dataset.killMatchup = '';node.dataset.attacker = '587';node.dataset.victim = '32878';root.append(node)});hide();expect(pending[0].signal.aborted).toBe(true);show();expect(pending).toHaveLength(2);pending[0].complete(Response.json({enough:true}));await settle();expect(root.querySelector('.kill-matchup')).toBeNull();pending[1].complete(Response.json({enough:false}));await settle();expect(root.querySelector('.kill-matchup')).toBeNull()})
+test('matchup waits for approach, discards hidden-page callbacks and resumes on restore',async()=>{
+  const watchers:Array<{notify:(visible:boolean)=>void;stop:ReturnType<typeof vi.fn>}> = []
+  vi.stubGlobal('IntersectionObserver',class {
+    disconnect = vi.fn()
+    constructor(private callback:IntersectionObserverCallback,options:IntersectionObserverInit) {
+      expect(options.rootMargin).toBe('400px 0px')
+    }
+    observe(target:Element) {
+      watchers.push({notify:visible=>this.callback([{target,isIntersecting:visible} as IntersectionObserverEntry],this as unknown as IntersectionObserver),stop:this.disconnect})
+    }
+  })
+  const pending = pendingRequests()
+  await mount(root=>{
+    const slot = document.createElement('div')
+    slot.dataset.killMatchup = '';slot.dataset.attacker = '587';slot.dataset.victim = '32878'
+    root.append(slot)
+  })
+  watchers[0].notify(false)
+  expect(pending).toHaveLength(0)
+  hide();expect(watchers[0].stop).toHaveBeenCalledOnce()
+  show();expect(watchers).toHaveLength(2)
+  watchers[0].notify(true);expect(pending).toHaveLength(0)
+  watchers[1].notify(true);watchers[1].notify(true)
+  expect(watchers[1].stop).toHaveBeenCalledOnce()
+  expect(pending.map(request=>request.path)).toEqual(['/api/matchup?attacker=587&victim=32878'])
+  hide();expect(pending[0].signal.aborted).toBe(true)
+  show();expect(watchers).toHaveLength(3)
+  watchers[2].notify(true)
+  pending[0].complete(Response.json({enough:true}))
+  pending[1].complete(Response.json({enough:false}))
+  await settle()
+  hide();show();expect(watchers).toHaveLength(3)
+})
+
 test('runtime fit and matchup guards reject corrupt rows and clamp displayed rates',()=>{expect(()=>readEditorFit({...fit,shipTypeId:0})).toThrow('Could not read');expect(()=>readEditorFit({...fit,drones:[{type_id:30,quantity:-1}]})).toThrow('Could not read');expect(killFitDocument(readEditorFit(fit),id)).toContain('drone,31,2,2');expect(readMatchup({enough:true,attacker_win_rate:130}).attacker_win_rate).toBe(100);expect(()=>readMatchup(null)).toThrow('Invalid')})

@@ -135,42 +135,16 @@ func buildMarketTree(rows []map[string]any) []*marketTreeNode {
 	return roots
 }
 
-func loadMarketPath(ctx context.Context, db Database, rawMarketGroupID any) (any, error) {
-	marketGroupID, ok := int64Value(rawMarketGroupID)
-	if !ok || marketGroupID <= 0 {
-		return nil, nil
+// The parent killmail query supplies the root-to-leaf names in a single row.
+func marketPathFromNames(value any) any {
+	names := stringSlice(value)
+	if len(names) == 0 {
+		return nil
 	}
-	rows, err := queryMaps(ctx, db, `
-		WITH RECURSIVE ancestors AS (
-			SELECT market_group_id, parent_group_id, name,
-			       ARRAY[market_group_id]::int[] AS visited, 1 AS depth
-			FROM inv_market_groups
-			WHERE market_group_id = $1
-			UNION ALL
-			SELECT parent.market_group_id, parent.parent_group_id, parent.name,
-			       child.visited || parent.market_group_id,
-			       child.depth + 1
-			FROM inv_market_groups parent
-			JOIN ancestors child
-			  ON parent.market_group_id = child.parent_group_id
-			WHERE child.depth < 16
-			  AND NOT parent.market_group_id = ANY(child.visited)
-		)
-		SELECT name
-		FROM ancestors
-		ORDER BY depth DESC`, marketGroupID)
-	if err != nil {
-		return nil, err
+	for i, name := range names {
+		names[i] = eve.Slugify(name)
 	}
-	if len(rows) == 0 {
-		return nil, nil
-	}
-	segments := make([]string, 0, len(rows))
-	for _, row := range rows {
-		name, _ := stringValue(row["name"])
-		segments = append(segments, eve.Slugify(name))
-	}
-	return "/market/" + strings.Join(segments, "/"), nil
+	return "/market/" + strings.Join(names, "/")
 }
 
 func marketGroupItemsHandler(opts Options) legacyHandler {

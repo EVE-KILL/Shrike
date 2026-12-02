@@ -558,7 +558,21 @@ func loadKillmailDetail(
 		       vco.palette AS victim_corporation_palette,
 		       va.name AS victim_alliance_name,
 		       ship.name AS victim_ship_name,
-		       ship.market_group_id AS victim_ship_market_group_id,
+		       ARRAY(
+		         WITH RECURSIVE ancestors AS (
+		           SELECT market_group_id, parent_group_id, name,
+		                  ARRAY[market_group_id] AS visited, 1 AS depth
+		           FROM inv_market_groups
+		           WHERE market_group_id = ship.market_group_id AND market_group_id > 0
+		           UNION ALL
+		           SELECT parent.market_group_id, parent.parent_group_id, parent.name,
+		                  child.visited || parent.market_group_id, child.depth + 1
+		           FROM ancestors child
+		           JOIN inv_market_groups parent ON parent.market_group_id = child.parent_group_id
+		           WHERE child.depth < 16 AND NOT parent.market_group_id = ANY(child.visited)
+		         )
+		         SELECT coalesce(name, '') FROM ancestors ORDER BY depth DESC
+		       ) AS market_names,
 		       ship_group.name AS victim_ship_group_name,
 		       system.system_name AS solar_system_name,
 		       system.security AS solar_system_security,
@@ -602,9 +616,131 @@ func loadKillmailDetail(
 	if err != nil || killmail == nil {
 		return nil, false, err
 	}
-	// Keep enrichment on indexed lookups from the selected attackers. Broad
-	// joins can scan the alliance and ship-group tables for each killmail.
-	attackers, err := queryMaps(ctx, db, `
+	queries := []databaseQuery{
+		{SQL: killmailDetailAttackersSQL, Args: []any{id}},
+		{SQL: killmailDetailItemsSQL, Args: []any{id}},
+	}
+	if killmail["victim_character_id"] != nil {
+		queries = append(queries, databaseQuery{SQL: killmailSiblingsSQL, Args: []any{
+			killmail["victim_character_id"], killmail["solar_system_id"],
+			killmail["killmail_time"], id, killmail["victim_ship_type_id"],
+		}})
+	}
+	parts, err := queryMapsBatch(ctx, db, queries...)
+	if err != nil {
+		return nil, false, err
+	}
+	attackers, items := parts[0], parts[1]
+	var siblings []map[string]any
+	if len(parts) == 3 {
+		siblings = parts[2]
+		for _, sibling := range siblings {
+			sibling["killmail_time"] = normalizeJSON(sibling["killmail_time"])
+		}
+	}
+
+	typeValues := make([]any, 0, 1+len(items))
+	typeValues = append(typeValues, killmail["victim_ship_type_id"])
+	// All items for this kill are already in memory. Zero is the legacy
+	// parent sentinel and must not flag the item at index zero as a container.
+	containerIndexes := make(map[int64]bool)
+	for _, item := range items {
+		if parent, ok := int64Value(item["parent_index"]); ok && parent != 0 {
+			containerIndexes[parent] = true
+		}
+		typeValues = append(typeValues, item["type_id"])
+	}
+	typeIDs := int32Slice(typeValues...)
+	prices, err := loadTypePrices(ctx, db, typeIDs, killmail["killmail_time"])
+	if err != nil {
+		return nil, false, err
+	}
+
+	// The item query already selects the public fields. Enrich its rows in place.
+	for _, item := range items {
+		index, _ := int64Value(item["item_index"])
+		typeID, _ := int64Value(item["type_id"])
+		flagID, _ := int64Value(item["flag_id"])
+		dropped, _ := int64Value(item["quantity_dropped"])
+		destroyed, _ := int64Value(item["quantity_destroyed"])
+		price := prices[typeID]
+		slot := categorizeFlag(flagID)
+		if item["parent_index"] != nil {
+			slot = "container_item"
+		}
+		item["is_container"] = containerIndexes[index]
+		item["slot"] = slot
+		item["price"] = price
+		item["total_value"] = price * float64(dropped+destroyed)
+	}
+
+	totalDamage := int64(0)
+	for _, attacker := range attackers {
+		damage, _ := int64Value(attacker["damage_done"])
+		totalDamage += damage
+	}
+
+	var location any
+	if killmail["location_item_id"] != nil {
+		location = map[string]any{
+			"item_id":   killmail["location_item_id"],
+			"item_name": killmail["location_item_name"],
+			"type_id":   killmail["location_type_id"],
+			"group_id":  killmail["location_group_id"],
+			"distance":  killmail["location_distance"],
+		}
+	}
+	victimShipID, _ := int64Value(killmail["victim_ship_type_id"])
+	body := map[string]any{
+		"killmail_id":   killmail["killmail_id"],
+		"killmail_hash": killmail["killmail_hash"],
+		"killmail_time": normalizeJSON(killmail["killmail_time"]),
+		"victim": map[string]any{
+			"character_id":        killmail["victim_character_id"],
+			"character_name":      killmail["victim_character_name"],
+			"corporation_id":      killmail["victim_corporation_id"],
+			"corporation_name":    killmail["victim_corporation_name"],
+			"corporation_palette": killmail["victim_corporation_palette"],
+			"alliance_id":         killmail["victim_alliance_id"],
+			"alliance_name":       killmail["victim_alliance_name"],
+			"ship_type_id":        killmail["victim_ship_type_id"],
+			"ship_name":           killmail["victim_ship_name"],
+			"ship_group_id":       killmail["victim_ship_group_id"],
+			"ship_group_name":     killmail["victim_ship_group_name"],
+			"ship_market_path":    marketPathFromNames(killmail["market_names"]),
+			"damage_taken":        zeroIfNil(killmail["victim_damage_taken"]),
+			"ship_price":          prices[victimShipID],
+		},
+		"solar_system_id":       killmail["solar_system_id"],
+		"solar_system_name":     killmail["solar_system_name"],
+		"solar_system_security": killmail["solar_system_security"],
+		"constellation_id":      killmail["constellation_id"],
+		"constellation_name":    killmail["constellation_name"],
+		"region_id":             killmail["region_id"],
+		"region_name":           killmail["region_name"],
+		"position_x":            killmail["position_x"],
+		"position_y":            killmail["position_y"],
+		"position_z":            killmail["position_z"],
+		"location":              location,
+		"total_value":           zeroIfNil(killmail["total_value"]),
+		"fitted_value":          zeroIfNil(killmail["fitted_value"]),
+		"dropped_value":         zeroIfNil(killmail["dropped_value"]),
+		"destroyed_value":       zeroIfNil(killmail["destroyed_value"]),
+		"points":                zeroIfNil(killmail["points"]),
+		"attacker_count":        zeroIfNil(killmail["attacker_count"]),
+		"is_npc":                falseIfNil(killmail["is_npc"]),
+		"is_solo":               falseIfNil(killmail["is_solo"]),
+		"total_damage":          totalDamage,
+		"attackers":             attackers,
+		"items":                 nonNilRows(items),
+		"siblings":              nonNilRows(siblings),
+	}
+	return body, true, nil
+}
+
+// Keep enrichment on indexed lookups from the selected attackers. Broad
+// joins can scan the alliance and ship-group tables for each killmail.
+const killmailDetailAttackersSQL = `
 		SELECT a.character_id, c.name AS character_name,
 		       a.corporation_id, co.name AS corporation_name,
 		       a.alliance_id, al.name AS alliance_name,
@@ -633,11 +769,9 @@ func loadKillmailDetail(
 			SELECT name FROM inv_types WHERE type_id = a.weapon_type_id LIMIT 1
 		) weapon ON true
 		WHERE a.killmail_id = $1
-		ORDER BY COALESCE(a.damage_done, 0) DESC, a.attacker_index ASC`, id)
-	if err != nil {
-		return nil, false, err
-	}
-	items, err := queryMaps(ctx, db, `
+		ORDER BY COALESCE(a.damage_done, 0) DESC, a.attacker_index ASC`
+
+const killmailDetailItemsSQL = `
 		SELECT i.item_index, i.type_id, t.name AS type_name,
 		       t.group_id, g.category_id, i.flag_id,
 		       f.flag_name, COALESCE(i.quantity_dropped, 0) AS quantity_dropped,
@@ -648,68 +782,9 @@ func loadKillmailDetail(
 		LEFT JOIN inv_groups g ON g.group_id = t.group_id
 		LEFT JOIN inv_flags f ON f.flag_id = i.flag_id
 		WHERE i.killmail_id = $1
-		ORDER BY i.item_index ASC`, id)
-	if err != nil {
-		return nil, false, err
-	}
+		ORDER BY i.item_index ASC`
 
-	typeValues := make([]any, 0, 1+len(items))
-	typeValues = append(typeValues, killmail["victim_ship_type_id"])
-	// All items for this kill are already in memory. Zero is the legacy
-	// parent sentinel and must not flag the item at index zero as a container.
-	containerIndexes := make(map[int64]bool)
-	for _, item := range items {
-		if parent, ok := int64Value(item["parent_index"]); ok && parent != 0 {
-			containerIndexes[parent] = true
-		}
-		typeValues = append(typeValues, item["type_id"])
-	}
-	typeIDs := int32Slice(typeValues...)
-	prices, err := loadTypePrices(ctx, db, typeIDs, killmail["killmail_time"])
-	if err != nil {
-		return nil, false, err
-	}
-
-	itemOutput := make([]map[string]any, 0, len(items))
-	for _, item := range items {
-		index, _ := int64Value(item["item_index"])
-		typeID, _ := int64Value(item["type_id"])
-		flagID, _ := int64Value(item["flag_id"])
-		dropped, _ := int64Value(item["quantity_dropped"])
-		destroyed, _ := int64Value(item["quantity_destroyed"])
-		price := prices[typeID]
-		slot := categorizeFlag(flagID)
-		if item["parent_index"] != nil {
-			slot = "container_item"
-		}
-		itemOutput = append(itemOutput, map[string]any{
-			"item_index":         item["item_index"],
-			"type_id":            item["type_id"],
-			"type_name":          item["type_name"],
-			"group_id":           item["group_id"],
-			"category_id":        item["category_id"],
-			"flag_id":            item["flag_id"],
-			"flag_name":          item["flag_name"],
-			"quantity_dropped":   item["quantity_dropped"],
-			"quantity_destroyed": item["quantity_destroyed"],
-			"singleton":          item["singleton"],
-			"parent_index":       item["parent_index"],
-			"is_container":       containerIndexes[index],
-			"slot":               slot,
-			"price":              price,
-			"total_value":        price * float64(dropped+destroyed),
-		})
-	}
-
-	totalDamage := int64(0)
-	for _, attacker := range attackers {
-		damage, _ := int64Value(attacker["damage_done"])
-		totalDamage += damage
-	}
-
-	siblings := []map[string]any{}
-	if killmail["victim_character_id"] != nil {
-		rows, queryErr := queryMaps(ctx, db, `
+const killmailSiblingsSQL = `
 			SELECT sibling.killmail_id,
 			       sibling.victim_ship_type_id AS ship_type_id,
 			       sibling.victim_ship_group_id AS ship_group_id,
@@ -726,82 +801,7 @@ func loadKillmailDetail(
 			  AND sibling.killmail_id <> $4
 			  AND sibling.victim_ship_type_id <> COALESCE($5, 0)
 			ORDER BY sibling.killmail_time DESC, sibling.killmail_id DESC
-			LIMIT 10`,
-			killmail["victim_character_id"],
-			killmail["solar_system_id"],
-			killmail["killmail_time"],
-			id,
-			killmail["victim_ship_type_id"],
-		)
-		if queryErr != nil {
-			return nil, false, queryErr
-		}
-		siblings = nonNilRows(rows)
-	}
-
-	marketPath, err := loadMarketPath(
-		ctx, db, killmail["victim_ship_market_group_id"],
-	)
-	if err != nil {
-		return nil, false, err
-	}
-	var location any
-	if killmail["location_item_id"] != nil {
-		location = map[string]any{
-			"item_id":   killmail["location_item_id"],
-			"item_name": killmail["location_item_name"],
-			"type_id":   killmail["location_type_id"],
-			"group_id":  killmail["location_group_id"],
-			"distance":  killmail["location_distance"],
-		}
-	}
-	victimShipID, _ := int64Value(killmail["victim_ship_type_id"])
-	body := map[string]any{
-		"killmail_id":   killmail["killmail_id"],
-		"killmail_hash": killmail["killmail_hash"],
-		"killmail_time": killmail["killmail_time"],
-		"victim": map[string]any{
-			"character_id":        killmail["victim_character_id"],
-			"character_name":      killmail["victim_character_name"],
-			"corporation_id":      killmail["victim_corporation_id"],
-			"corporation_name":    killmail["victim_corporation_name"],
-			"corporation_palette": killmail["victim_corporation_palette"],
-			"alliance_id":         killmail["victim_alliance_id"],
-			"alliance_name":       killmail["victim_alliance_name"],
-			"ship_type_id":        killmail["victim_ship_type_id"],
-			"ship_name":           killmail["victim_ship_name"],
-			"ship_group_id":       killmail["victim_ship_group_id"],
-			"ship_group_name":     killmail["victim_ship_group_name"],
-			"ship_market_path":    marketPath,
-			"damage_taken":        zeroIfNil(killmail["victim_damage_taken"]),
-			"ship_price":          prices[victimShipID],
-		},
-		"solar_system_id":       killmail["solar_system_id"],
-		"solar_system_name":     killmail["solar_system_name"],
-		"solar_system_security": killmail["solar_system_security"],
-		"constellation_id":      killmail["constellation_id"],
-		"constellation_name":    killmail["constellation_name"],
-		"region_id":             killmail["region_id"],
-		"region_name":           killmail["region_name"],
-		"position_x":            killmail["position_x"],
-		"position_y":            killmail["position_y"],
-		"position_z":            killmail["position_z"],
-		"location":              location,
-		"total_value":           zeroIfNil(killmail["total_value"]),
-		"fitted_value":          zeroIfNil(killmail["fitted_value"]),
-		"dropped_value":         zeroIfNil(killmail["dropped_value"]),
-		"destroyed_value":       zeroIfNil(killmail["destroyed_value"]),
-		"points":                zeroIfNil(killmail["points"]),
-		"attacker_count":        zeroIfNil(killmail["attacker_count"]),
-		"is_npc":                falseIfNil(killmail["is_npc"]),
-		"is_solo":               falseIfNil(killmail["is_solo"]),
-		"total_damage":          totalDamage,
-		"attackers":             attackers,
-		"items":                 itemOutput,
-		"siblings":              siblings,
-	}
-	return body, true, nil
-}
+			LIMIT 10`
 
 func loadTypePrices(
 	ctx context.Context,
