@@ -45,7 +45,7 @@ RUN CGO_ENABLED=0 GOOS=${TARGETOS} GOARCH=${TARGETARCH} \
     -ldflags="-s -w -X main.version=${VERSION} -X main.commit=${COMMIT}" \
     -o /out/shrike ./cmd/shrike
 
-FROM alpine:3.24 AS runtime
+FROM alpine:3.25 AS runtime
 RUN apk add --no-cache ca-certificates tini tzdata libgcc \
     && addgroup -S -g 1000 shrike && adduser -S -u 1000 -G shrike shrike
 WORKDIR /app
