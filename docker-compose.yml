@@ -75,7 +75,7 @@ services:
       retries: 10
 
   memgraph:
-    image: memgraph/memgraph:3.14.0
+    image: memgraph/memgraph:3.15.0
     ports:
       - "7687:7687"
     volumes:
