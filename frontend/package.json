@@ -20,18 +20,18 @@
     "flatbuffers": "25.9.23"
   },
   "devDependencies": {
-    "@iconify-json/lucide": "1.2.160",
-    "@iconify/utils": "3.1.7",
+    "@iconify-json/lucide": "1.2.168",
+    "@iconify/utils": "3.1.8",
     "@tailwindcss/node": "4.3.5",
     "@tailwindcss/oxide": "4.3.5",
     "@types/d3-contour": "3.0.6",
     "@types/d3-delaunay": "6.0.4",
-    "@types/node": "26.6.11",
+    "@types/node": "26.6.12",
     "@typescript/typescript6": "6.0.2",
     "esbuild": "0.28.2",
     "happy-dom": "21.0.4",
-    "tsx": "4.23.15",
-    "typescript": "7.0.2",
+    "tsx": "4.23.16",
+    "typescript": "7.1.2",
     "vitest": "5.1.2"
   }
 }
